@@ -58,109 +58,78 @@ RealChain intentionally models **Property Owner / Asset Manager** and **Fraction
 
 ## System Architecture
 
-### 1. Full-Stack Hybrid (CQRS) Architecture
+### 1. System Architecture (CQRS Read / Write Split)
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'fontFamily': 'ui-sans-serif, system-ui, sans-serif', 'fontSize': '13px', 'lineColor': '#475569', 'primaryTextColor': '#0f172a', 'edgeLabelBackground': '#f8fafc'}}}%%
-flowchart TB
-  subgraph Client["Client Tier — Browser"]
-    SPA["React 18 SPA (Owner & Investor Views)"]
-    MM["MetaMask Signer (Optional)"]
-  end
+flowchart LR
+  SPA["React 18 SPA"]
+  API["Express 5 API"]
+  SBX["Sandbox Signer"]
+  L2["Base Sepolia L2"]
+  IDX["20s Log Indexer"]
+  DB[("MongoDB / JSON")]
 
-  subgraph Backend["API & Worker Tier — Node.js / Express 5"]
-    REST["Express 5 REST API (Rate Limit · SIWE · Cache)"]
-    SBX["1-Click Sandbox Signer (/api/sandbox)"]
-    IDX["Event Indexer (20s Checkpointed Poll)"]
-  end
+  SPA -- "O(1) Reads" --> API
+  API --> DB
+  SPA -- "1-Click Demo" --> SBX
+  SBX -- "Allowlisted Tx" --> L2
+  SPA -- "MetaMask Tx" --> L2
+  L2 -- "Contract Events" --> IDX
+  IDX -- "Upserts" --> DB
 
-  subgraph Storage["Read Store Tier — Persistence"]
-    MDB[("MongoDB (8 Indexed Collections)")]
-    FBK[("JSON Fallback Store (Offline Safe)")]
-  end
+  classDef client fill:#1e3a5f,stroke:#38bdf8,stroke-width:2px,color:#f8fafc
+  classDef server fill:#064e3b,stroke:#34d399,stroke-width:2px,color:#f8fafc
+  classDef chain fill:#312e81,stroke:#818cf8,stroke-width:2px,color:#f8fafc
+  classDef store fill:#78350f,stroke:#fbbf24,stroke-width:2px,color:#f8fafc
 
-  subgraph Chain["Settlement Tier — Base Sepolia L2 (84532)"]
-    FAC["PropertyFactory + MockUSDC"]
-    TRIO["Isolated Property Trio (100 PROP · Rental V1/V2 · Market)"]
-  end
-
-  SPA -- "1. O(1) reads & statements" --> REST
-  REST --> MDB
-  REST -. "Offline fallback" .-> FBK
-  SPA -- "2a. 1-click demo tx" --> SBX
-  SPA -. "2b. Self-custody tx" .-> MM
-  SBX -- "Allowlisted tx" --> TRIO
-  MM -- "Signed tx" --> TRIO
-  FAC -- "Deploys per building" --> TRIO
-  TRIO -- "3. Contract events" --> IDX
-  IDX -- "4. Idempotent upserts" --> MDB
-  SPA -. "Fallback RPC reads" .-> TRIO
-
-  classDef clientNode fill:#ffffff,stroke:#2563eb,stroke-width:1.5px,color:#0f172a
-  classDef apiNode fill:#ffffff,stroke:#16a34a,stroke-width:1.5px,color:#0f172a
-  classDef dbNode fill:#ffffff,stroke:#d97706,stroke-width:1.5px,color:#0f172a
-  classDef chainNode fill:#ffffff,stroke:#4f46e5,stroke-width:1.5px,color:#0f172a
-
-  class SPA,MM clientNode
-  class REST,SBX,IDX apiNode
-  class MDB,FBK dbNode
-  class FAC,TRIO chainNode
-
-  style Client fill:#eff6ff,stroke:#93c5fd,stroke-width:1.5px,color:#1e3a8a
-  style Backend fill:#f0fdf4,stroke:#86efac,stroke-width:1.5px,color:#14532d
-  style Storage fill:#fffbeb,stroke:#fcd34d,stroke-width:1.5px,color:#92400e
-  style Chain fill:#eef2ff,stroke:#a5b4fc,stroke-width:1.5px,color:#312e81
+  class SPA client
+  class API,SBX,IDX server
+  class L2 chain
+  class DB store
 ```
 
-- **1. Read path (solid arrows):** Fast `O(1)` queries hit MongoDB through Express; if MongoDB is offline, `/epochs`, `/transactions`, and `/users` fall back to the local JSON store, and `HolderList` falls back to direct RPC reads.
-- **2. Write path (`2a` Sandbox vs `2b` MetaMask):** Every action routes through one unified frontend hook — Sandbox hits the allowlisted server signer (no wallet needed), while self-custody signs locally in MetaMask.
-- **3–4. Event sync:** `indexer.js` polls Base Sepolia every `20s` from saved block checkpoints and idempotently upserts MongoDB.
+- **Blue (`Client`):** React SPA (`Owner` & `Investor` views) with dedicated read RPC fallback.
+- **Green (`Backend`):** Express 5 API (`600/60` rate limits, SIWE, TTL caches), allowlisted Sandbox signer, and checkpointed `20s` indexer.
+- **Indigo (`L2 Chain`):** `PropertyFactory`, `MockUSDC`, and isolated per-property contract trios (`100 PROP`, Rental V1/V2, Market).
+- **Amber (`Storage`):** MongoDB (`8` indexed collections) with automatic local JSON fallback when offline.
 
-### 2. Transaction & Sync Lifecycle
+### 2. Transaction & Dual-Sync Pipeline
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'fontFamily': 'ui-sans-serif, system-ui, sans-serif', 'actorBkg': '#0f172a', 'actorTextColor': '#f8fafc', 'actorBorder': '#334155', 'signalColor': '#334155', 'signalTextColor': '#0f172a', 'labelBoxBkgColor': '#f1f5f9', 'labelTextColor': '#0f172a', 'noteBkgColor': '#fef3c7', 'noteTextColor': '#78350f', 'activationBkgColor': '#dbeafe'}}}%%
-sequenceDiagram
-  autonumber
-  participant UI as React SPA
-  participant API as Express 5 API
-  participant L2 as Base Sepolia L2
-  participant DB as MongoDB / Fallback
+flowchart LR
+  ACT(["User Action"])
+  SBX["1-Click Sandbox"]
+  MM["MetaMask Signer"]
+  L2["Base Sepolia L2"]
+  FAST["Fast-Path POST"]
+  IDX["20s Indexer"]
+  DB[("MongoDB / JSON")]
 
-  rect rgb(238, 242, 255)
-    Note over UI,L2: Phase 1 — On-Chain Settlement
-    alt 1-Click Sandbox (No Wallet)
-      UI->>API: POST /api/sandbox/execute
-      API->>L2: Resolve target via PropertyFactory(id) + auto-approve + sign
-      L2-->>API: Tx receipt (status: 1)
-      API-->>UI: 200 OK { hash, gasMethod: "sandbox" }
-    else Self-Custody (MetaMask)
-      UI->>L2: User signs & broadcasts directly
-      L2-->>UI: Tx receipt (status: 1)
-    end
-  end
+  ACT -- "No Wallet" --> SBX
+  ACT -- "Self-Custody" --> MM
+  SBX -- "Factory Lookup + Sign" --> L2
+  MM -- "Direct Tx" --> L2
+  L2 -- "Tx Receipt" --> FAST
+  L2 -- "Event Logs" --> IDX
+  FAST -- "Instant Rent Slip" --> DB
+  IDX -- "Verified Upsert" --> DB
 
-  rect rgb(236, 253, 245)
-    Note over UI,DB: Phase 2 — Fast-Path Metadata (Instant UI Update)
-    UI->>API: POST /api/transactions (txHash, epochIds)
-    API->>DB: Dedup by txHash & update user totals
-    opt Rent Deposit / Statement Edit
-      UI->>API: POST /api/properties/:id/epochs (Gross - Maint = Net)
-      API->>DB: Upsert itemized statement
-    end
-  end
+  classDef trigger fill:#0f172a,stroke:#94a3b8,stroke-width:2px,color:#f8fafc
+  classDef client fill:#1e3a5f,stroke:#38bdf8,stroke-width:2px,color:#f8fafc
+  classDef server fill:#064e3b,stroke:#34d399,stroke-width:2px,color:#f8fafc
+  classDef chain fill:#312e81,stroke:#818cf8,stroke-width:2px,color:#f8fafc
+  classDef store fill:#78350f,stroke:#fbbf24,stroke-width:2px,color:#f8fafc
 
-  rect rgb(255, 251, 235)
-    Note over L2,DB: Phase 3 — Authoritative Reconciliation (Every 20s)
-    API->>L2: queryFilter(checkpoint..latest)
-    L2-->>API: Verified contract logs
-    API->>DB: Idempotent upsert
-  end
+  class ACT trigger
+  class MM client
+  class SBX,FAST,IDX server
+  class L2 chain
+  class DB store
 ```
 
-- **Phase 1 (Indigo):** On-chain execution either via the allowlisted Sandbox signer or direct MetaMask signature.
-- **Phase 2 (Green):** Immediate off-chain write so itemized rent statements and claim `epochIds` show up right away without waiting for the next indexer poll.
-- **Phase 3 (Amber):** Background indexer reconciles authoritative on-chain events every `20s`, guaranteeing consistency even if the user closes their tab mid-transaction.
+- **Dual signing fork:** Run actions via the zero-wallet Sandbox signer (`POST /api/sandbox/execute`) or directly through MetaMask.
+- **Atomic L2 settlement:** Contracts execute on Base Sepolia (`chainId: 84532`) with `SafeERC20`, `ReentrancyGuard`, and `block.timestamp - 1` snapshots.
+- **Dual sync join:** Fast-path `POST` updates itemized rent statements & `epochIds` immediately, while the `20s` indexer reconciles authoritative logs in the background.
 
 ---
 
