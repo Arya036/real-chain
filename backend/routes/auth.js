@@ -2,18 +2,25 @@ const express = require("express");
 const crypto = require("crypto");
 const mongoose = require("mongoose");
 const router = express.Router();
-const { issueNonce } = require("../middleware/siwe");
+const { ethers } = require("ethers");
+const { issueNonce, SIWE_PREFIX } = require("../middleware/siwe");
 const AuthUser = require("../models/AuthUser");
+const AuthNonce = require("../models/AuthNonce");
+const User = require("../models/User");
 
 const JWT_ALG = "HS256";
 const JWT_TTL_SECONDS = 7 * 24 * 60 * 60;
 const PASSWORD_MIN_LENGTH = 6;
 const EMAIL_RX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const WALLET_RX = /^0x[a-fA-F0-9]{40}$/;
-const ROLES = new Set(["owner", "tenant"]);
+const ROLES = new Set(["owner", "investor", "tenant"]);
 
 function getJwtSecret() {
-  return process.env.JWT_SECRET || "realchain-dev-jwt-secret-change-me";
+  if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("JWT_SECRET environment variable must be set in production");
+  }
+  return "realchain-dev-jwt-secret-change-me";
 }
 
 function base64url(input) {
@@ -148,12 +155,49 @@ async function requireJwt(req, res, next) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 router.get("/nonce", async (req, res) => {
+  if (!requireDbReady(res)) return;
   try {
     const wallet = (req.query.wallet || "").toString();
     const out = await issueNonce(wallet);
     res.json(out);
   } catch (err) {
     res.status(400).json({ error: err.message || "nonce issue failed" });
+  }
+});
+
+// ── POST /api/auth/wallet-login — SIWE wallet login returning a bound JWT ───
+router.post("/wallet-login", async (req, res) => {
+  if (!requireDbReady(res)) return;
+  try {
+    const wallet = String(req.body?.wallet || "").trim().toLowerCase();
+    const signature = String(req.body?.signature || "").trim();
+    const nonce = String(req.body?.nonce || "").trim();
+    if (!WALLET_RX.test(wallet) || !signature || !nonce) {
+      return res.status(400).json({ error: "wallet, signature, and nonce are required" });
+    }
+    const stored = await AuthNonce.findOne({ wallet });
+    if (!stored || stored.nonce !== nonce || stored.expiresAt < new Date()) {
+      return res.status(401).json({ error: "Invalid or expired nonce — request a fresh one" });
+    }
+    const recovered = ethers.verifyMessage(SIWE_PREFIX + nonce, signature);
+    if (recovered.toLowerCase() !== wallet) {
+      return res.status(401).json({ error: "Signature does not match wallet" });
+    }
+    await AuthNonce.deleteOne({ _id: stored._id });
+    const profile = await User.findOneAndUpdate(
+      { wallet },
+      { $set: { lastConnected: new Date() } },
+      { upsert: true, returnDocument: "after" }
+    );
+    const role = profile?.role === "owner" ? "owner" : "investor";
+    const token = signJwt({ sub: wallet, wallet, role, authType: "siwe", assetWallet: wallet });
+    return res.json({
+      token,
+      expiresIn: JWT_TTL_SECONDS,
+      user: { id: wallet, wallet, role, authType: "siwe", assetWallet: wallet },
+    });
+  } catch (err) {
+    return res.status(401).json({ error: err.message || "Wallet login failed" });
   }
 });
 
@@ -172,7 +216,7 @@ router.post("/signup", async (req, res) => {
       return res.status(400).json({ error: `Password must be at least ${PASSWORD_MIN_LENGTH} characters` });
     }
     if (!ROLES.has(role)) {
-      return res.status(400).json({ error: "Role must be owner or tenant" });
+      return res.status(400).json({ error: "Role must be owner, investor, or tenant" });
     }
 
     const existing = await AuthUser.findOne({ email });
@@ -244,6 +288,31 @@ router.patch("/me", requireJwt, async (req, res) => {
           return res.status(400).json({ error: "Enter a valid 0x wallet address" });
         }
         const wallet = rawWallet.toLowerCase();
+        // Prevent wallet-spoofing / 409 lockout: require cryptographic proof
+        // via SIWE signature when linking a new wallet address.
+        const signature = String(req.body?.signature || "").trim();
+        const nonce = String(req.body?.nonce || "").trim();
+        if (user.assetWallet !== wallet) {
+          if (!signature || !nonce) {
+            return res.status(400).json({
+              error: "Linking an owner wallet requires a SIWE signature (signature + nonce)",
+            });
+          }
+          const stored = await AuthNonce.findOne({ wallet });
+          if (!stored || stored.nonce !== nonce || stored.expiresAt < new Date()) {
+            return res.status(401).json({ error: "Invalid or expired nonce — request a fresh one" });
+          }
+          let recovered;
+          try {
+            recovered = ethers.verifyMessage(SIWE_PREFIX + nonce, signature);
+          } catch {
+            return res.status(401).json({ error: "Signature verification failed" });
+          }
+          if (recovered.toLowerCase() !== wallet) {
+            return res.status(401).json({ error: "Signature does not match the wallet being linked" });
+          }
+          await AuthNonce.deleteOne({ _id: stored._id });
+        }
         const existing = await AuthUser.findOne({
           assetWallet: wallet,
           _id: { $ne: user._id },

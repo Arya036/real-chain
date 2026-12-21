@@ -5,16 +5,12 @@ import { useWeb3 } from "../context/Web3Context";
 import useMarketPrice from "../hooks/useMarketPrice";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CostBanner — shows estimated gas cost for the upcoming MetaMask transaction.
-// Displays real-time on-chain gas estimate converted to USD.
-//
-// Props:
-//   - target, abi, fnName, args, value? — describe the call to estimate
-//   - estimate (optional)               — caller-provided fallback gas estimate
+// CostBanner — shows real-time estimated Base Sepolia L2 gas cost (or notes
+// that Sandbox Mode signs using the pre-funded testnet demo wallet).
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function CostBanner({ target, abi, fnName, args = [], value = 0n, estimate, className = "" }) {
-  const { provider, account } = useWeb3();
+  const { provider, account, isSandbox } = useWeb3();
   const ethUsdRate = useMarketPrice();
   const [ethCost, setEthCost] = useState(null);
   const [gasUnits, setGasUnits] = useState(null);
@@ -32,14 +28,11 @@ export default function CostBanner({ target, abi, fnName, args = [], value = 0n,
         try {
           if (rp && account) gas = await rp.estimateGas(tx);
         } catch (_) { /* keep estimate fallback */ }
-        if (!gas) gas = 100_000n;
+        if (!gas) gas = 120_000n;
 
-        let gasPrice = 1_000_000_000n; // 1 gwei default
+        let gasPrice = 6_000_000n; // ~0.006 gwei typical Base Sepolia L2
         try {
           if (rp) {
-            // Base L2 doesn't support eth_maxPriorityFeePerGas (used by
-            // getFeeData), so fall back to the legacy eth_gasPrice RPC call
-            // which all chains support.
             const raw = await rp.send("eth_gasPrice", []);
             gasPrice = BigInt(raw);
           }
@@ -67,24 +60,17 @@ export default function CostBanner({ target, abi, fnName, args = [], value = 0n,
   };
 
   return (
-    <div className={`cost-banner ${className}`} role="group" aria-label="Estimated transaction cost">
+    <div className={`cost-banner ${className}`} role="group" aria-label="Estimated network fee">
       <div className="cost-row is-active">
         <div className="cost-label">
-          <Icon name="bolt" size={12} /> Gas paid in Mock USD · no ETH needed
+          <Icon name={isSandbox ? "bolt" : "shield"} size={12} />{" "}
+          {isSandbox ? "Sandbox Testnet Signer (free for demo)" : "Estimated Base Sepolia L2 fee"}
         </div>
-        <div className="cost-value tabular">{fmtUsd(ethCost)}</div>
+        <div className="cost-value tabular">{isSandbox ? "$0.00" : fmtUsd(ethCost)}</div>
         <div className="cost-meta">
-          <Icon name="check" size={11} /> {gasUnits ? `~${gasUnits.toLocaleString()} gas units` : "estimating…"}
+          <Icon name="check" size={11} />{" "}
+          {gasUnits ? `~${gasUnits.toLocaleString()} gas units` : "estimating…"}
           <span className="text-muted"> · Base Sepolia L2</span>
-        </div>
-      </div>
-      <div className="cost-row" style={{ opacity: 0.5 }}>
-        <div className="cost-label">
-          <Icon name="drop" size={12} /> Traditional gas (ETH)
-        </div>
-        <div className="cost-value tabular">{fmtUsd(ethCost)}</div>
-        <div className="cost-meta">
-          <Icon name="alert" size={11} /> same cost, but requires ETH in wallet
         </div>
       </div>
     </div>

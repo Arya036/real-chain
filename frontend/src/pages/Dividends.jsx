@@ -13,26 +13,171 @@ import {
   OnChainBadge,
   EpochCadenceIndicator,
   FractionalOwnershipBar,
+  explorerUrlForTx,
 } from "../components/ScreenPrimitives";
 import { CONTRACT_ADDRESSES, RENTAL_DISTRIBUTION_ABI, BACKEND_URL } from "../config/contracts";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// "Claim Rent" page — granular per-property view (replaces the old Dividends).
-// Route stays /dividends so old links still resolve (per Requirement 11.2).
-// All visible labels read "Claim Rent" / "Rent" — Requirement 11.1.
+// "Claim Rent" page — granular per-property view (route stays /dividends).
+//
+// Shows each investor:
+//   - Their EXACT pro-rata rent share at the epoch snapshot (from
+//     ERC20Votes.getPastVotes / getPastTotalSupply), NOT the building total.
+//   - The total building-wide pool alongside as secondary context.
+//   - Off-chain itemized rent breakdown statements (Gross - Maint. = Net + Note)
+//     saved via MongoDB or the local fallback store.
+//   - Real claim timestamp + clickable BaseScan tx link recovered from either
+//     backend claim logs OR on-chain DividendClaimed / AllDividendsClaimed events.
 // ─────────────────────────────────────────────────────────────────────────────
 
+const RENTAL_IFACE = new ethers.Interface(RENTAL_DISTRIBUTION_ABI);
+const DIVIDEND_CLAIMED_TOPIC = RENTAL_IFACE.getEvent("DividendClaimed").topicHash;
+const ALL_CLAIMED_TOPIC = RENTAL_IFACE.getEvent("AllDividendsClaimed").topicHash;
+
+function fmtDateTime(tsSec) {
+  if (!tsSec) return null;
+  const d = new Date(Number(tsSec) * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleString("en-IN", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function fmtDateShort(tsSec) {
+  if (!tsSec) return "—";
+  const d = new Date(Number(tsSec) * 1000);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
+}
+
+// Recover exact claim timestamps & txHashes for an account from backend tx logs
+// and recent on-chain claim events (covers pre-existing seeded claims too!).
+async function loadClaimProofs(propertyId, rentalAddress, account, provider) {
+  const byEpoch = new Map(); // epochIndex -> { claimTs, claimTxHash }
+  let latestAllClaim = null; // { claimTs, claimTxHash }
+
+  // 1) Fast path: backend transaction log
+  try {
+    const r = await fetch(
+      `${BACKEND_URL}/api/transactions?wallet=${encodeURIComponent(account)}&action=claim&property=${propertyId}&limit=50`
+    );
+    if (r.ok) {
+      const data = await r.json();
+      const rows = Array.isArray(data?.transactions) ? data.transactions : [];
+      for (const tx of rows) {
+        const claimTs = tx.createdAt ? Math.floor(new Date(tx.createdAt).getTime() / 1000) : null;
+        const proof = { claimTs, claimTxHash: tx.txHash || null };
+        if (Array.isArray(tx.epochIds) && tx.epochIds.length > 0) {
+          for (const eid of tx.epochIds) {
+            if (!byEpoch.has(Number(eid))) byEpoch.set(Number(eid), proof);
+          }
+        } else if (!latestAllClaim && proof.claimTxHash) {
+          latestAllClaim = proof;
+        }
+      }
+    }
+  } catch { /* backend optional */ }
+
+  // 2) On-chain event scan — adapts automatically to RPC getLogs range caps
+  //    (e.g. https://sepolia.base.org caps eth_getLogs at 200 blocks).
+  try {
+    const userTopic = ethers.zeroPadValue(account.toLowerCase(), 32);
+    const latest = await provider.getBlockNumber();
+    let chunk = 1_900;
+    const maxChunks = 20;
+    const blockTsCache = new Map();
+    const getBlockTs = async (bn) => {
+      if (blockTsCache.has(bn)) return blockTsCache.get(bn);
+      try {
+        const blk = await provider.getBlock(bn);
+        const ts = blk ? Number(blk.timestamp) : null;
+        blockTsCache.set(bn, ts);
+        return ts;
+      } catch {
+        return null;
+      }
+    };
+
+    let toBlock = latest;
+    for (let i = 0; i < maxChunks && toBlock >= 0; i++) {
+      const fromBlock = Math.max(0, toBlock - chunk + 1);
+      try {
+        const [singleLogs, allLogs] = await Promise.all([
+          provider.getLogs({
+            address: rentalAddress,
+            topics: [DIVIDEND_CLAIMED_TOPIC, userTopic],
+            fromBlock,
+            toBlock,
+          }),
+          provider.getLogs({
+            address: rentalAddress,
+            topics: [ALL_CLAIMED_TOPIC, userTopic],
+            fromBlock,
+            toBlock,
+          }),
+        ]);
+
+        for (const log of singleLogs) {
+          try {
+            const parsed = RENTAL_IFACE.parseLog(log);
+            const eid = Number(parsed.args.epochIndex);
+            if (!byEpoch.has(eid)) {
+              const claimTs = await getBlockTs(log.blockNumber);
+              byEpoch.set(eid, { claimTs, claimTxHash: log.transactionHash });
+            }
+          } catch { /* ignore malformed log */ }
+        }
+
+        if (allLogs.length > 0 && !latestAllClaim) {
+          const newest = allLogs[allLogs.length - 1];
+          const claimTs = await getBlockTs(newest.blockNumber);
+          latestAllClaim = { claimTs, claimTxHash: newest.transactionHash };
+        }
+        if (fromBlock === 0) break;
+        toBlock = fromBlock - 1;
+      } catch (chunkErr) {
+        const msg = String(chunkErr?.error?.message || chunkErr?.message || "");
+        const capMatch = msg.match(/limited to a (\d+) range/i) || msg.match(/max block range (\d+)/i);
+        if (capMatch) {
+          const cap = Math.max(10, Number(capMatch[1]));
+          if (cap < chunk) {
+            chunk = cap;
+            i--; // retry same toBlock with discovered cap
+            continue;
+          }
+        }
+        if (chunk > 190) {
+          chunk = 190;
+          i--;
+          continue;
+        }
+        if (fromBlock === 0) break;
+        toBlock = fromBlock - 1;
+      }
+    }
+  } catch { /* chain scan best-effort */ }
+
+  return { byEpoch, latestAllClaim };
+}
+
 export default function Dividends() {
-  const { account, getReadFactory, getReadPropertyContracts, fmtUsdc, fmtProp, refreshUsdcBalance } = useWeb3();
+  const { account, isSandbox, getReadFactory, getReadPropertyContracts, getReadProvider, fmtUsdc, fmtProp, refreshUsdcBalance } = useWeb3();
   const { ugfExecute, ugfApprove, isUGFEnabled, logTx } = useUGF();
   const { toast } = useToast();
   const [properties, setProperties] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => { if (account) load(); else { setLoading(false); setProperties([]); } }, [account]);
+  useEffect(() => {
+    if (account) load();
+    else { setLoading(false); setProperties([]); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [account]);
 
   // Live refresh — pending rent and epoch state shift on every claim/deposit
-  // dispatched anywhere in the app.
   useEffect(() => {
     function onTx() { if (account) load(); }
     window.addEventListener("realchain:tx", onTx);
@@ -44,8 +189,10 @@ export default function Dividends() {
     if (properties.length === 0) setLoading(true);
     try {
       const factory = getReadFactory();
+      const provider = getReadProvider();
       const count = Number(await factory.getPropertiesCount());
       const ps = [];
+
       for (let i = 0; i < count; i++) {
         const p = await factory.properties(i);
         const { token, rental } = getReadPropertyContracts({
@@ -54,41 +201,90 @@ export default function Dividends() {
           marketplace: p.marketplace,
         });
 
-        const epochCount = Number(await rental.epochCount());
-        let epochs = [];
-
-        // Try loading epochs from backend API (fast — single HTTP call)
-        try {
-          const apiRes = await fetch(`${BACKEND_URL}/api/properties/${i}/epochs?limit=50`);
-          if (apiRes.ok) {
-            const apiEpochs = await apiRes.json();
-            if (apiEpochs.length > 0) {
-              // Enrich with per-user claimed status from chain
-              epochs = await Promise.all(apiEpochs.map(async (e) => {
-                const isClaimed = await rental.claimed(e.id, account).catch(() => false);
-                return { id: e.id, total: BigInt(e.total), ts: e.ts, isClaimed };
-              }));
-            }
-          }
-        } catch { /* API unavailable — fall through to chain */ }
-
-        // Fallback: read directly from chain if API returned nothing
-        if (epochs.length === 0 && epochCount > 0) {
-          for (let j = 0; j < epochCount; j++) {
-            const [total, , ts] = await rental.getEpoch(j);
-            const isClaimed = await rental.claimed(j, account);
-            epochs.push({ id: j, total, ts: Number(ts), isClaimed });
-          }
-        }
-
-        const [pending, balance, totalSupply] = await Promise.all([
+        const [epochCountBn, pending, balance, totalSupply, apiEpochs] = await Promise.all([
+          rental.epochCount(),
           rental.pendingDividends(account),
           token.balanceOf(account),
           token.totalSupply(),
+          fetch(`${BACKEND_URL}/api/properties/${i}/epochs?limit=100`)
+            .then((r) => (r.ok ? r.json() : []))
+            .catch(() => []),
         ]);
 
-        // Compute median cadence over the last 12 deposits — used by the
-        // EpochCadenceIndicator to show the projected next deposit date.
+        const epochCount = Number(epochCountBn);
+        const metaById = new Map(
+          (Array.isArray(apiEpochs) ? apiEpochs : []).map((e) => [Number(e.id), e])
+        );
+
+        // Fetch on-chain epoch records + exact historical snapshot share for every epoch
+        let epochs = [];
+        if (epochCount > 0) {
+          const indices = Array.from({ length: epochCount }, (_, j) => j);
+          const [onChainEpochs, proofs] = await Promise.all([
+            Promise.all(indices.map(async (j) => {
+              const [[total, snapshotTime, ts], isClaimed] = await Promise.all([
+                rental.getEpoch(j),
+                rental.claimed(j, account),
+              ]);
+              const snapNum = Number(snapshotTime);
+              let userSnapBal = balance;
+              let snapSupply = totalSupply;
+              if (snapNum > 0) {
+                try {
+                  [userSnapBal, snapSupply] = await Promise.all([
+                    token.getPastVotes(account, snapNum),
+                    token.getPastTotalSupply(snapNum),
+                  ]);
+                } catch {
+                  // Fallback to live balance only if snapshot query fails
+                  userSnapBal = balance;
+                  snapSupply = totalSupply;
+                }
+              }
+              const myShare = snapSupply > 0n ? (userSnapBal * total) / snapSupply : 0n;
+              const mySharePct = snapSupply > 0n
+                ? (Number(userSnapBal) / Number(snapSupply)) * 100
+                : 0;
+              const meta = metaById.get(j) || {};
+              return {
+                id: j,
+                total,
+                snapshotTime: snapNum,
+                ts: Number(ts),
+                isClaimed,
+                myShare,
+                mySharePct,
+                depositTxHash: meta.txHash || null,
+                monthLabel: meta.monthLabel || null,
+                grossRent: meta.grossRent ?? null,
+                maintenanceCost: meta.maintenanceCost ?? 0,
+                managementFee: meta.managementFee ?? 0,
+                note: meta.note || null,
+                claimTs: null,
+                claimTxHash: null,
+              };
+            })),
+            loadClaimProofs(i, p.rentalDistribution, account, provider),
+          ]);
+
+          epochs = onChainEpochs
+            .map((e) => {
+              if (!e.isClaimed) return e;
+              const exactProof = proofs.byEpoch.get(e.id);
+              const fallbackProof = proofs.latestAllClaim;
+              const picked = exactProof || (
+                fallbackProof && fallbackProof.claimTs && fallbackProof.claimTs >= e.ts
+                  ? fallbackProof
+                  : null
+              );
+              return picked
+                ? { ...e, claimTs: picked.claimTs || null, claimTxHash: picked.claimTxHash || null }
+                : e;
+            })
+            .sort((a, b) => b.id - a.id); // Newest epoch first
+        }
+
+        // Compute median cadence over the last 12 deposits
         let cadenceDays = null;
         let lastDepositAt = null;
         if (epochs.length >= 2) {
@@ -124,7 +320,7 @@ export default function Dividends() {
     return (
       <ConnectGate
         title="Connect to claim your rent"
-        message="Sign in with MetaMask to see pending rent across every property you hold tokens for."
+        message="Use 1-Click Sandbox Mode in the top bar or connect MetaMask to see pending rent and your exact payout share across every property."
       />
     );
   }
@@ -135,7 +331,7 @@ export default function Dividends() {
         <div className="page-header-row">
           <div>
             <h1>Claim <span className="accent">rent</span></h1>
-            <p>Per-property breakdown of every rent epoch — claim individually or use the dashboard hero for one-tap claim-all.</p>
+            <p>Your exact snapshot payout share per rent epoch, itemized owner rent statements, and on-chain collection proof.</p>
           </div>
           <Link to="/investor" className="btn btn-secondary btn-sm">
             <Icon name="grid" size={12} /> One-tap claim-all <Icon name="arrowRight" size={11} />
@@ -171,6 +367,7 @@ export default function Dividends() {
               ugfExecute={ugfExecute}
               ugfApprove={ugfApprove}
               isUGFEnabled={isUGFEnabled}
+              isSandbox={isSandbox}
               logTx={logTx}
               onRefresh={load}
               refreshUsdcBalance={refreshUsdcBalance}
@@ -184,9 +381,9 @@ export default function Dividends() {
   );
 }
 
-function RentCard({ data, fmtUsdc, fmtProp, ugfExecute, ugfApprove, isUGFEnabled, logTx, onRefresh, refreshUsdcBalance, toast, getReadPropertyContracts }) {
+function RentCard({ data, fmtUsdc, fmtProp, ugfExecute, ugfApprove, isSandbox, logTx, onRefresh, refreshUsdcBalance, toast, getReadPropertyContracts }) {
   const { prop, balance, totalSupply, pending, epochCount, epochs, isOwner, propId, cadenceDays, lastDepositAt } = data;
-  const [busy, setBusy] = useState(null); // null | "claim" | "deposit"
+  const [busy, setBusy] = useState(null); // null | "claim" | `epoch-${id}` | "deposit"
   const [depositAmt, setDepositAmt] = useState("");
   const [lastTxHash, setLastTxHash] = useState(null);
   const hasPending = pending > 0n;
@@ -197,17 +394,47 @@ function RentCard({ data, fmtUsdc, fmtProp, ugfExecute, ugfApprove, isUGFEnabled
   async function handleClaim() {
     setBusy("claim");
     try {
-      const receipt = await ugfExecute(prop.rentalDistribution, RENTAL_DISTRIBUTION_ABI, "claimAll", []);
+      const unclaimedEpochIds = epochs
+        .filter((e) => !e.isClaimed && e.myShare > 0n)
+        .map((e) => e.id);
+      const receipt = await ugfExecute(prop.rentalDistribution, RENTAL_DISTRIBUTION_ABI, "claimAll", [], { propertyId: propId });
       const txHash = receipt?.hash || receipt?.transactionHash || null;
       setLastTxHash(txHash);
       logTx({
-        txHash, type: "claim",
+        txHash,
+        type: "claim",
         propertyId: propId,
         amount: Number(pending) / 1e6,
-        gasMethod: isUGFEnabled ? "ugf" : "eth",
+        epochIds: unclaimedEpochIds,
+        gasMethod: isSandbox ? "sandbox" : "eth",
       });
       toast.success("Rent claimed", { msg: `${fmtUsdc(pending)} arrived in your wallet.` });
-      onRefresh(); refreshUsdcBalance();
+      await onRefresh();
+      refreshUsdcBalance();
+    } catch (e) {
+      toast.error("Claim failed", { msg: (e.reason || e.message || "").slice(0, 180) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleClaimEpoch(epoch) {
+    setBusy(`epoch-${epoch.id}`);
+    try {
+      const receipt = await ugfExecute(prop.rentalDistribution, RENTAL_DISTRIBUTION_ABI, "claimEpoch", [epoch.id], { propertyId: propId });
+      const txHash = receipt?.hash || receipt?.transactionHash || null;
+      setLastTxHash(txHash);
+      logTx({
+        txHash,
+        type: "claim",
+        propertyId: propId,
+        amount: Number(epoch.myShare) / 1e6,
+        epochIds: [epoch.id],
+        gasMethod: isSandbox ? "sandbox" : "eth",
+      });
+      toast.success(`Epoch #${epoch.id} claimed`, { msg: `${fmtUsdc(epoch.myShare)} arrived in your wallet.` });
+      await onRefresh();
+      refreshUsdcBalance();
     } catch (e) {
       toast.error("Claim failed", { msg: (e.reason || e.message || "").slice(0, 180) });
     } finally {
@@ -220,30 +447,31 @@ function RentCard({ data, fmtUsdc, fmtProp, ugfExecute, ugfApprove, isUGFEnabled
     const amt = BigInt(Math.floor(parseFloat(depositAmt) * 1e6));
     setBusy("deposit");
     try {
-      toast.info("Step 1/2 — Approving USDC", { msg: "Confirm in MetaMask to allow USDC spending." });
-      await ugfApprove(CONTRACT_ADDRESSES.mockUsdc, prop.rentalDistribution, amt);
-
-      toast.info("Step 2/2 — Depositing rent", { msg: "Confirm in MetaMask to create a new epoch." });
-      const receipt = await ugfExecute(prop.rentalDistribution, RENTAL_DISTRIBUTION_ABI, "depositRental", [amt]);
+      if (!isSandbox) {
+        toast.info("Step 1/2 — Approving USDC", { msg: "Confirm in wallet to allow USDC spending." });
+        await ugfApprove(CONTRACT_ADDRESSES.mockUsdc, prop.rentalDistribution, amt, { propertyId: propId });
+        toast.info("Step 2/2 — Depositing rent", { msg: "Confirm in wallet to create a new epoch." });
+      }
+      const receipt = await ugfExecute(prop.rentalDistribution, RENTAL_DISTRIBUTION_ABI, "depositRental", [amt], { propertyId: propId });
       const txHash = receipt?.hash || receipt?.transactionHash || null;
       setLastTxHash(txHash);
       logTx({
         txHash, type: "deposit",
         propertyId: propId,
         amount: parseFloat(depositAmt),
-        gasMethod: isUGFEnabled ? "ugf" : "eth",
+        gasMethod: isSandbox ? "sandbox" : "eth",
       });
       toast.success("Rent deposited", { msg: `${fmtUsdc(amt)} added to a new epoch.` });
       setDepositAmt("");
 
-      // Persist epoch to backend immediately (fast-path)
+      // Persist epoch immediately (MongoDB or fallback store)
       try {
         const { rental: rentalRo } = getReadPropertyContracts({
           propertyToken: prop.propertyToken,
           rentalDistribution: prop.rentalDistribution,
           marketplace: prop.marketplace,
         });
-        await new Promise((r) => setTimeout(r, 2000));
+        await new Promise((r) => setTimeout(r, 1500));
         const newEpochCount = Number(await rentalRo.epochCount());
         const lastIdx = newEpochCount - 1;
         if (lastIdx >= 0) {
@@ -257,6 +485,7 @@ function RentCard({ data, fmtUsdc, fmtProp, ugfExecute, ugfApprove, isUGFEnabled
               amountRaw: total.toString(),
               timestamp: Number(ts),
               txHash,
+              depositor: prop.owner,
             }),
           });
         }
@@ -307,7 +536,7 @@ function RentCard({ data, fmtUsdc, fmtProp, ugfExecute, ugfApprove, isUGFEnabled
           </div>
         </div>
 
-        {/* Fractional ownership + cadence — visible blockchain context */}
+        {/* Fractional ownership + cadence */}
         <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 16, marginBottom: 16, alignItems: "center" }}>
           <FractionalOwnershipBar
             holding={balanceNum}
@@ -326,7 +555,7 @@ function RentCard({ data, fmtUsdc, fmtProp, ugfExecute, ugfApprove, isUGFEnabled
                 : <><Icon name="bolt" size={13} /> Claim {fmtUsdc(pending)}</>}
             </button>
             <UGFBadge />
-            <GasMethodBadge method={isUGFEnabled ? "ugf" : "eth"} compact />
+            <GasMethodBadge method={isSandbox ? "sandbox" : "eth"} compact />
             <ContractMethodBadge contractName="RentalDistribution" methodName="claimAll" address={prop.rentalDistribution} />
             {lastTxHash && <OnChainBadge txHash={lastTxHash} label="Last claim" />}
           </div>
@@ -369,27 +598,98 @@ function RentCard({ data, fmtUsdc, fmtProp, ugfExecute, ugfApprove, isUGFEnabled
             <div className="table-wrap" style={{ background: "var(--bg-elevated)", borderRadius: "var(--radius-md)", border: "1px solid var(--border)" }}>
               <table>
                 <thead>
-                  <tr><th>#</th><th>Amount</th><th>Date</th><th>Status</th></tr>
+                  <tr>
+                    <th>Epoch & Statement</th>
+                    <th>Your Rent Share</th>
+                    <th>Building Pool</th>
+                    <th>Status & Collected At</th>
+                  </tr>
                 </thead>
                 <tbody>
-                  {epochs.map((e) => (
-                    <tr key={e.id}>
-                      <td className="text-muted text-sm">#{e.id}</td>
-                      <td className="font-bold" style={{ color: "var(--amber-400)" }}>{fmtUsdc(e.total)}</td>
-                      <td className="text-muted text-sm">
-                        {new Date(e.ts * 1000).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}
-                      </td>
-                      <td>
-                        {balance === 0n ? (
-                          <span className="badge badge-muted">No holdings</span>
-                        ) : e.isClaimed ? (
-                          <span className="badge badge-success"><Icon name="check" size={10} /> Claimed</span>
-                        ) : (
-                          <span className="badge badge-gold">Pending</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {epochs.map((e) => {
+                    const hasStatement = Boolean(e.monthLabel || e.grossRent != null || e.note);
+                    const claimUrl = explorerUrlForTx(e.claimTxHash);
+                    return (
+                      <tr key={e.id}>
+                        <td style={{ minWidth: 190 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span className="font-mono text-sm" style={{ fontWeight: 700 }}>#{e.id}</span>
+                            {e.monthLabel && <span className="badge badge-accent">{e.monthLabel}</span>}
+                          </div>
+                          {hasStatement ? (
+                            <div
+                              style={{
+                                marginTop: 6,
+                                padding: "6px 8px",
+                                borderRadius: 6,
+                                background: "var(--bg-card)",
+                                border: "1px solid var(--border)",
+                                fontSize: 11,
+                                color: "var(--fg-muted)",
+                              }}
+                            >
+                              {e.grossRent != null && (
+                                <div>
+                                  Gross <strong>${Number(e.grossRent).toFixed(2)}</strong>
+                                  {" − "}Maint. <strong>${Number(e.maintenanceCost || 0).toFixed(2)}</strong>
+                                  {" = "}Net <strong>{fmtUsdc(e.total)}</strong>
+                                </div>
+                              )}
+                              {e.note && <div style={{ marginTop: e.grossRent != null ? 2 : 0 }}>{e.note}</div>}
+                            </div>
+                          ) : (
+                            <div className="text-xs text-muted" style={{ marginTop: 2 }}>No statement attached</div>
+                          )}
+                        </td>
+
+                        <td>
+                          <div className="font-bold" style={{ fontSize: 15, color: e.myShare > 0n ? "#16a34a" : "var(--fg-muted)" }}>
+                            {fmtUsdc(e.myShare)}
+                          </div>
+                          <div className="text-xs text-muted" style={{ marginTop: 2 }}>
+                            {e.mySharePct.toFixed(2)}% share at snapshot
+                          </div>
+                        </td>
+
+                        <td>
+                          <div style={{ fontWeight: 600, fontSize: 13 }}>{fmtUsdc(e.total)}</div>
+                          <div className="text-xs text-muted" style={{ marginTop: 2 }}>
+                            Deposited {fmtDateShort(e.ts)}
+                          </div>
+                        </td>
+
+                        <td>
+                          {e.myShare === 0n ? (
+                            <span className="badge badge-muted">No tokens at snapshot</span>
+                          ) : e.isClaimed ? (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
+                              <span className="badge badge-success"><Icon name="check" size={10} /> Collected</span>
+                              {e.claimTs && (
+                                <span className="text-xs text-muted">{fmtDateTime(e.claimTs)}</span>
+                              )}
+                              {claimUrl && (
+                                <a href={claimUrl} target="_blank" rel="noreferrer" className="text-xs" style={{ fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                  Tx proof <Icon name="external" size={10} />
+                                </a>
+                              )}
+                            </div>
+                          ) : (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-start" }}>
+                              <span className="badge badge-gold">Pending</span>
+                              <button
+                                className="btn btn-primary btn-sm"
+                                onClick={() => handleClaimEpoch(e)}
+                                disabled={busy === `epoch-${e.id}` || busy === "claim"}
+                                style={{ fontSize: 11, padding: "4px 10px" }}
+                              >
+                                {busy === `epoch-${e.id}` ? "Claiming…" : `Claim ${fmtUsdc(e.myShare)}`}
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

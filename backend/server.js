@@ -36,15 +36,18 @@ const ALLOWED_ORIGINS = [
   "http://localhost:5173",
   "http://localhost:3000",
   "https://real-chain-git-main-ayushs-projects-f90c82c1.vercel.app",
+  ...(process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean) : []),
 ];
-// Also allow any *.vercel.app subdomain for preview deploys
+// Allow explicit origins and Vercel previews; only allow arbitrary origins outside production
 app.use(cors({
   origin: (origin, cb) => {
     if (!origin || ALLOWED_ORIGINS.includes(origin) || /\.vercel\.app$/.test(origin)) {
-      cb(null, true);
-    } else {
-      cb(null, true); // allow all for hackathon demo
+      return cb(null, true);
     }
+    if (process.env.NODE_ENV !== "production") {
+      return cb(null, true);
+    }
+    return cb(new Error("Origin not allowed by CORS"));
   },
   credentials: true,
 }));
@@ -53,9 +56,15 @@ app.use(pinoHttp({
   logger,
   // Don't spam health-checks into the log stream.
   autoLogging: { ignore: (req) => req.url === "/api/health" },
+  customLogLevel: (_req, res, err) => {
+    if (err || res.statusCode >= 500) return "warn";
+    if (res.statusCode >= 400) return "warn";
+    return "info";
+  },
   serializers: {
     req: (req) => ({ method: req.method, url: req.url }),
     res: (res) => ({ statusCode: res.statusCode }),
+    err: (err) => ({ message: err?.message }),
   },
 }));
 
@@ -85,20 +94,27 @@ const { requireDb } = require("./middleware/db");
 // Auth nonce issuance is unauthenticated by definition.
 app.use("/api/auth", require("./routes/auth"));
 
-// Existing routes stay unauthenticated for read; writes still go through but
-// are rate-limited. Production mode flips this to require SIWE on writes.
-app.use("/api/properties", requireDb, require("./routes/properties"));
-app.use("/api/transactions", requireDb, (req, res, next) => {
+// Properties, transactions, and users now gracefully fall back to the local
+// JSON fallback store (`utils/fallbackStore.js`) when MongoDB is disconnected,
+// keeping itemized rent statements, claim timestamps, and holder labels live.
+app.use("/api/properties", (req, res, next) => {
+  if (req.method !== "GET") return writeLimiter(req, res, next);
+  return next();
+}, require("./routes/properties"));
+app.use("/api/transactions", (req, res, next) => {
   if (req.method !== "GET") return writeLimiter(req, res, next);
   return next();
 }, require("./routes/transactions"));
-app.use("/api/users", requireDb, (req, res, next) => {
+app.use("/api/users", (req, res, next) => {
   if (req.method !== "GET") return writeLimiter(req, res, next);
   return next();
 }, require("./routes/users"));
 
 // Faucet doesn't depend on MongoDB — direct on-chain mint. Stricter limiter.
 app.use("/api/faucet", writeLimiter, require("./routes/faucet"));
+
+// 1-Click Recruiter Sandbox Signer — allows zero-MetaMask demo txs on testnet/local.
+app.use("/api/sandbox", writeLimiter, require("./routes/sandbox"));
 
 // Market data — ETH/USD price feed for the cost banner / SmartAgent. Cached.
 // No DB dependency, so it lives outside the requireDb wrapper.

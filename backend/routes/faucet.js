@@ -1,17 +1,24 @@
 const express = require("express");
 const router = express.Router();
+const fs = require("fs");
+const path = require("path");
 const { ethers } = require("ethers");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // /api/faucet/usdc — server-side mint of 100 mock USDC.
-//
-// Requires FAUCET_PRIVATE_KEY (or PRIVATE_KEY) and VITE_MOCK_USDC_ADDRESS in
-// the root .env. If either is missing, returns 503 with a clear hint so the
-// frontend toast says "faucet unavailable" but the rest of the UI keeps working.
+// Works on both Base Sepolia (uses PRIVATE_KEY) and local Hardhat (Account #0).
 // ─────────────────────────────────────────────────────────────────────────────
 
 const COOLDOWN_MS = 60 * 60 * 1000; // 1 hour per wallet
 const _lastMint = new Map();        // in-memory rate limit
+const LOCAL_DEFAULT_OWNER_PK = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
+function loadDeployed() {
+  const p = path.resolve(__dirname, "../../deployed-addresses.json");
+  if (!fs.existsSync(p)) return null;
+  try { return JSON.parse(fs.readFileSync(p, "utf8")); }
+  catch { return null; }
+}
 
 const MOCK_USDC_ABI = [
   "function mint(address,uint256) external",
@@ -37,7 +44,13 @@ router.post("/usdc", async (req, res) => {
       return res.status(429).json({ error: `Cooldown — try again in ${minsLeft}m` });
     }
 
-    const pk = getEnv("FAUCET_PRIVATE_KEY", getEnv("PRIVATE_KEY", null));
+    const deployed = loadDeployed();
+    const mode = (process.env.VITE_NETWORK_MODE || deployed?.network || "baseSepolia").toLowerCase();
+    const isLocal = mode === "local" || mode === "localhost" || mode === "hardhat";
+
+    const pk = isLocal
+      ? getEnv("LOCAL_OWNER_PRIVATE_KEY", LOCAL_DEFAULT_OWNER_PK)
+      : getEnv("FAUCET_PRIVATE_KEY", getEnv("PRIVATE_KEY", null));
     if (!pk) {
       return res.status(503).json({
         error: "Faucet not configured",
@@ -45,13 +58,15 @@ router.post("/usdc", async (req, res) => {
       });
     }
 
-    const usdcAddress = getEnv("VITE_MOCK_USDC_ADDRESS", null);
+    const usdcAddress = getEnv("VITE_MOCK_USDC_ADDRESS", deployed?.mockUsdc || null);
     if (!usdcAddress) {
       return res.status(503).json({ error: "VITE_MOCK_USDC_ADDRESS not set" });
     }
 
-    const rpcUrl = getEnv("BASE_SEPOLIA_RPC_URL", "https://sepolia.base.org");
-    const provider = new ethers.JsonRpcProvider(rpcUrl);
+    const rpcUrl = isLocal
+      ? getEnv("LOCAL_RPC_URL", "http://127.0.0.1:8545")
+      : getEnv("BASE_SEPOLIA_RPC_URL", "https://sepolia.base.org");
+    const provider = new ethers.JsonRpcProvider(rpcUrl, undefined, { cacheTimeout: -1 });
     const signer = new ethers.Wallet(pk.startsWith("0x") ? pk : `0x${pk}`, provider);
     const usdc = new ethers.Contract(usdcAddress, MOCK_USDC_ABI, signer);
 

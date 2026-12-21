@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const Transaction = require("../models/Transaction");
 const User = require("../models/User");
+const fallbackStore = require("../utils/fallbackStore");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // /api/transactions
@@ -47,7 +48,7 @@ function buildFilter(q) {
     else if (ACTION_ALIASES[action] === undefined) filter.type = "__no_match__";
   }
   if (q.gasMethod && q.gasMethod !== "all") {
-    if (q.gasMethod === "ugf" || q.gasMethod === "eth") filter.gasMethod = q.gasMethod;
+    if (q.gasMethod === "ugf" || q.gasMethod === "eth" || q.gasMethod === "sandbox") filter.gasMethod = q.gasMethod;
   }
   if (q.property != null && q.property !== "" && q.property !== "all") {
     const pid = Number(q.property);
@@ -61,6 +62,9 @@ function buildFilter(q) {
 // ── GET /api/transactions — Paginated list ───────────────────────────────────
 router.get("/", async (req, res) => {
   try {
+    if (!fallbackStore.isDbConnected()) {
+      return res.json(fallbackStore.listTransactions(req.query));
+    }
     const filter = buildFilter(req.query);
     const limit = Math.min(parseInt(req.query.limit) || 50, 200);
 
@@ -98,10 +102,31 @@ router.post("/", async (req, res) => {
   try {
     const body = req.body || {};
     const action = body.action || body.type;
-    const { txHash, from, propertyId, amount, tokenAmount, gasMethod, gasCostUsd } = body;
+    const { txHash, from, propertyId, amount, tokenAmount, gasMethod, gasCostUsd, epochIds, chainId } = body;
 
     if (!txHash || !action || !from) {
       return res.status(400).json({ error: "txHash, action (or type), and from are required" });
+    }
+
+    const cleanEpochIds = Array.isArray(epochIds)
+      ? epochIds.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n >= 0)
+      : undefined;
+
+    if (!fallbackStore.isDbConnected()) {
+      const { duplicate, doc } = fallbackStore.insertTransaction({
+        txHash,
+        action,
+        from,
+        propertyId,
+        amount,
+        tokenAmount,
+        gasMethod,
+        gasCostUsd,
+        epochIds: cleanEpochIds,
+        chainId,
+      });
+      if (duplicate) return res.status(200).json({ message: "Transaction already logged", ...doc });
+      return res.status(201).json(doc);
     }
 
     const tx = await Transaction.create({
@@ -113,6 +138,8 @@ router.post("/", async (req, res) => {
       tokenAmount: tokenAmount || 0,
       gasMethod:   gasMethod || "eth",
       gasCostUsd:  gasCostUsd || 0,
+      ...(cleanEpochIds && cleanEpochIds.length > 0 ? { epochIds: cleanEpochIds } : {}),
+      ...(chainId != null ? { chainId: Number(chainId) } : {}),
       status:      "confirmed",
     });
 
@@ -133,29 +160,12 @@ router.post("/", async (req, res) => {
   }
 });
 
-// ── GET /api/transactions/stats/:wallet — Per-wallet P&L stats ───────────────
-router.get("/stats/:wallet", async (req, res) => {
-  try {
-    const wallet = req.params.wallet.toLowerCase();
-    const txs = await Transaction.find({
-      from: { $regex: new RegExp(`^${wallet}$`, "i") },
-    });
-    let totalInvested = 0, totalClaimed = 0, claimCount = 0;
-    txs.forEach((tx) => {
-      const amt = Number(tx.amount || 0);
-      const action = tx.type || "";
-      if (action === "buy") totalInvested += amt;
-      if (action === "claim") { totalClaimed += amt; claimCount++; }
-    });
-    res.json({ totalInvested, totalClaimed, totalTransactions: txs.length, claimCount });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
 // ── GET /api/transactions/stats — Global platform stats ──────────────────────
 router.get("/stats", async (req, res) => {
   try {
+    if (!fallbackStore.isDbConnected()) {
+      return res.json(fallbackStore.getGlobalStats());
+    }
     const [claimStats, buyStats, depositStats, totalTxs, ugfTxs, distinctHolders, distinctProperties] = await Promise.all([
       Transaction.aggregate([{ $match: { type: "claim" } }, { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }]),
       Transaction.aggregate([{ $match: { type: "buy" } }, { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }]),
@@ -196,6 +206,10 @@ router.get("/timeseries", async (req, res) => {
   try {
     const requested = parseInt(req.query.window || req.query.days, 10);
     const days = Math.min(Math.max(Number.isFinite(requested) ? requested : 30, 1), 365);
+    if (!fallbackStore.isDbConnected()) {
+      const daily = fallbackStore.getTimeseries(days, req.query.bucket === "hour" ? "hour" : "day");
+      return res.json({ daily, bucket: req.query.bucket || "day", days, window: days });
+    }
     const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
     const bucket = req.query.bucket === "hour" ? "%Y-%m-%dT%H:00" : "%Y-%m-%d";
 
@@ -226,6 +240,9 @@ router.get("/timeseries", async (req, res) => {
 router.get("/stats/:wallet", async (req, res) => {
   try {
     const wallet = req.params.wallet.toLowerCase();
+    if (!fallbackStore.isDbConnected()) {
+      return res.json(fallbackStore.getWalletStats(wallet));
+    }
     const [claimStats, buyStats, txCount, ugfCount] = await Promise.all([
       Transaction.aggregate([{ $match: { from: wallet, type: "claim" } }, { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }]),
       Transaction.aggregate([{ $match: { from: wallet, type: "buy" } }, { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } }]),

@@ -229,7 +229,7 @@ export default function Home() {
         <div className="page-header-row">
           <div>
             <h1>Tokenized <span className="accent">real estate</span> marketplace</h1>
-            <p>Buy fractional ownership, earn USDC rent, and trade anytime — gas paid in Mock USD via UGF.</p>
+            <p>Buy fractional ownership, earn snapshot-secured USDC rent, and trade anytime on Base Sepolia L2.</p>
           </div>
           <div className="flex gap-3 flex-wrap items-center">
             <span className={`badge ${nodeOnline ? "badge-success" : "badge-danger"}`}>

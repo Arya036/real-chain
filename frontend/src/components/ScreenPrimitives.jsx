@@ -48,17 +48,23 @@ export function OnChainBadge({ txHash, label = "On-chain", chainId }) {
   );
 }
 
-// ── Gas method badge — "Gas paid in Mock USD via UGF" / "Gas paid in ETH" ──
-export function GasMethodBadge({ method = "ugf", compact = false }) {
+// ── Gas / execution method badge ────────────────────────────────────────────
+export function GasMethodBadge({ method = "eth", compact = false }) {
+  const isSandbox = method === "sandbox";
   const isUgf = method === "ugf";
-  const text = isUgf ? "Gas paid in Mock USD via UGF" : "Gas paid in ETH";
+  const text = isSandbox
+    ? "Sandbox Testnet Signer"
+    : isUgf
+      ? "Legacy UGF relay"
+      : "Base Sepolia L2 (ETH)";
+  const shortLabel = isSandbox ? "Sandbox" : isUgf ? "UGF" : "L2 ETH";
   return (
     <span
-      className={`sp-gas-badge ${isUgf ? "is-ugf" : "is-eth"} ${compact ? "is-compact" : ""}`}
+      className={`sp-gas-badge ${(isSandbox || isUgf) ? "is-ugf" : "is-eth"} ${compact ? "is-compact" : ""}`}
       title={text}
     >
-      <Icon name={isUgf ? "bolt" : "alert"} size={10} />
-      {compact ? (isUgf ? "UGF" : "ETH") : text}
+      <Icon name={isSandbox ? "bolt" : "shield"} size={10} />
+      {compact ? shortLabel : text}
     </span>
   );
 }

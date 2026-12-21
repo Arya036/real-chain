@@ -34,7 +34,7 @@ export default function TransactionReceipt({ tx, onClose }) {
       `  Amount       $${amount.toFixed(6)} USDC`,
       `  Property     #${propertyId}`,
       `  Wallet       ${wallet}`,
-      `  Gas Method   ${gas === "ugf" ? "Gasless (UGF)" : "ETH Gas"}`,
+      `  Execution    ${gas === "sandbox" ? "Sandbox Testnet Signer" : gas === "ugf" ? "Legacy UGF" : "Base Sepolia L2 (ETH)"}`,
       `  Tx Hash      ${hash}`,
       "",
       thin,

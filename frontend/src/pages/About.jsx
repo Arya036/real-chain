@@ -23,14 +23,13 @@ export default function About() {
             borderRadius: 10, border: "1px solid #191A23", display: "inline-block",
             transform: "rotate(-1deg)", boxShadow: "0 3px 0 0 #191A23",
           }}>
-            zero-ETH
-          </span>{" "}claims
+            snapshot-secured
+          </span>{" "}rent
         </h1>
         <p style={{ fontSize: 18, color: "var(--text-secondary)", maxWidth: 640, margin: "0 auto", lineHeight: 1.7 }}>
-          RealChain is a blockchain-based fractional real estate investment platform
-          built as a research and hackathon project. It solves two problems at once:
-          the illiquidity of real estate ownership, and the ETH gas barrier that
-          shuts out stablecoin-only users from Web3.
+          RealChain is a full-stack distributed financial settlement platform for
+          fractional real estate on Base Sepolia L2 — engineered around snapshot
+          exploit defense, O(1) dividend scaling, and a checkpointed event indexer.
         </p>
       </div>
 
@@ -54,10 +53,11 @@ export default function About() {
               requires ETH for gas, shutting out anyone who only holds stablecoins.
             </p>
             <p style={{ color: "var(--text-secondary)", lineHeight: 1.8, fontSize: 15 }}>
-              RealChain removes both walls. Fractional ownership means you can invest
-              from as little as one token. The Universal Gas Framework means you never
-              need ETH — gas is paid in Mock USD. The result: anyone with a stablecoin
-              balance can own a slice of real property and earn rent.
+              RealChain removes those barriers by splitting any property into 100
+              ERC-20Votes shares settled in USDC on Base Sepolia L2, pairing
+              tamper-proof rent vaults with itemized monthly statements, and
+              offering 1-Click Sandbox Mode so reviewers can test every flow
+              without installing MetaMask.
             </p>
           </div>
         </div>
@@ -91,8 +91,8 @@ export default function About() {
               },
               {
                 step: "05", icon: "bolt",
-                title: "Gas is paid in Mock USD — no ETH needed",
-                body: "Every transaction (buy, deposit, claim, list, cancel) routes through the Universal Gas Framework. The investor's wallet pays gas in TYI_MOCK_USD instead of native ETH. This means a fresh wallet with only USDC can participate fully — the single biggest onboarding barrier in Web3 is removed.",
+                title: "1-Click Sandbox Mode or direct wallet",
+                body: "Recruiters and non-Web3 reviewers can flip between pre-funded Demo Owner and Demo Investor personas with zero browser extension. Web3 users can connect MetaMask directly on Base Sepolia L2 or use Privy embedded wallets when configured.",
               },
               {
                 step: "06", icon: "trending",
@@ -244,7 +244,7 @@ export default function About() {
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 14 }}>
           {[
             { icon: "building", title: "Smart contracts",         desc: "PropertyToken (ERC-20Votes), RentalDistribution V1 + V2, Marketplace, PropertyFactory — all on Base Sepolia." },
-            { icon: "bolt",     title: "Zero-ETH gasless flow",   desc: "Every transaction routes through the Universal Gas Framework. Gas is paid in TYI_MOCK_USD — no ETH needed." },
+            { icon: "bolt",     title: "1-Click Sandbox Mode",   desc: "Switch between pre-funded Demo Owner and Demo Investor personas on Base Sepolia L2 — zero extension needed." },
             { icon: "coins",    title: "USDC rent distribution",  desc: "Automated epoch-based rent distribution. Snapshot-secured so only holders at deposit time can claim." },
             { icon: "trending", title: "Secondary marketplace",   desc: "Peer-to-peer token trading. List, buy, and cancel listings without leaving the dApp." },
             { icon: "users",    title: "Role-based dashboards",   desc: "Owner control room for deposits and property management. Investor dashboard for portfolio and claims." },
@@ -283,7 +283,7 @@ export default function About() {
             { label: "Hardhat",                  desc: "Local Ethereum node, compiler, test runner, and deploy scripts." },
             { label: "ethers.js v6",             desc: "JavaScript library for all blockchain reads and writes." },
             { label: "React 18 + Vite",          desc: "Frontend SPA with HMR and optimised production builds." },
-            { label: "Universal Gas Framework",  desc: "Gasless transactions — gas settled in TYI_MOCK_USD, not ETH." },
+            { label: "O(1) Reward Accumulator",  desc: "RentalDistribution V2 cuts 48-epoch claim cost by 11.5× using transfer-time hooks." },
             { label: "Express + MongoDB",        desc: "Off-chain indexer, transaction history, user profiles, analytics API." },
             { label: "Base Sepolia",             desc: "EVM-compatible L2 testnet — fast, cheap, and ERC-20 compatible." },
           ].map((t) => (
@@ -314,7 +314,7 @@ export default function About() {
             <div style={{ color: "var(--text-secondary)", fontSize: 15, lineHeight: 1.7, flex: 1, minWidth: 240 }}>
               A team of builders passionate about making real estate investment
               accessible to everyone through blockchain technology. RealChain was
-              built as a UGF Hackathon submission and academic research project,
+              built as a distributed systems engineering and academic research project,
               combining a working dApp with a formal security proof and gas
               benchmark study.
             </div>

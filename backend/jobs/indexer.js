@@ -72,6 +72,7 @@ const ABI_TOKEN = [
 const ABI_RENTAL = [
   "event RentalDeposited(uint256 indexed epochIndex,uint256 amount,uint256 timestamp)",
   "event AllDividendsClaimed(address indexed user,uint256 totalAmount,uint256 epochCount)",
+  "event DividendsClaimed(address indexed user,uint256 amount)",
   "function epochCount() view returns (uint256)",
 ];
 const ABI_MARKET = [
@@ -88,9 +89,16 @@ function loadDeployedAddresses() {
   catch (e) { logger.warn({ err: e.message }, "indexer: deployed-addresses parse failed"); return null; }
 }
 
-function getProvider() {
-  const url = process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org";
-  return new ethers.JsonRpcProvider(url);
+function getRpcUrl(addrs) {
+  const net = String(addrs?.network || "").toLowerCase();
+  if (net === "localhost" || net === "hardhat") {
+    return process.env.LOCAL_RPC_URL || "http://127.0.0.1:8545";
+  }
+  return process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org";
+}
+
+function getProvider(addrs) {
+  return new ethers.JsonRpcProvider(getRpcUrl(addrs));
 }
 
 async function getCheckpoint(chainId, addr, event) {
@@ -257,7 +265,7 @@ async function indexProperty(provider, doc, chainId) {
     );
   }, ctx);
 
-  // Claims
+  // Claims (V1 AllDividendsClaimed + V2 DividendsClaimed)
   const fromC = await getCheckpoint(chainId, doc.rentalAddress, "AllDividendsClaimed");
   await scanLogs(provider, rental, "AllDividendsClaimed", fromC, latest, async (log) => {
     await upsertTransaction({
@@ -266,6 +274,20 @@ async function indexProperty(provider, doc, chainId) {
       from: log.args.user.toLowerCase(),
       propertyId: doc.propertyId,
       amount: Number(log.args.totalAmount) / 1e6,
+      gasMethod: "eth",
+      status: "confirmed",
+      chainId,
+    });
+  }, ctx);
+
+  const fromC2 = await getCheckpoint(chainId, doc.rentalAddress, "DividendsClaimed");
+  await scanLogs(provider, rental, "DividendsClaimed", fromC2, latest, async (log) => {
+    await upsertTransaction({
+      txHash: log.transactionHash,
+      type: "claim",
+      from: log.args.user.toLowerCase(),
+      propertyId: doc.propertyId,
+      amount: Number(log.args.amount) / 1e6,
       gasMethod: "eth",
       status: "confirmed",
       chainId,
@@ -329,7 +351,8 @@ async function indexProperty(provider, doc, chainId) {
     ]);
     const totalSupply = Number(ethers.formatEther(totalSupplyRaw));
     const ownerSupply = Number(ethers.formatEther(ownerBalanceRaw));
-    const tokensRemaining = Math.max(0, totalSupply - ownerSupply);
+    // tokensRemaining = owner's unsold primary supply (matches Home.jsx)
+    const tokensRemaining = Math.max(0, ownerSupply);
     const pricePerToken = Number(pricePerTokenRaw) / 1e6;
 
     // Pull rent aggregates from the rows we just persisted so cadence /
@@ -386,7 +409,7 @@ async function tick() {
     logger.debug("indexer: deployed-addresses.json missing factory; skipping tick");
     return;
   }
-  const provider = getProvider();
+  const provider = getProvider(addrs);
   const network = await provider.getNetwork();
   const chainId = Number(network.chainId);
 
@@ -424,7 +447,7 @@ function start() {
       }
     } catch (e) {
       if (isRpcUnreachable(e)) {
-        const url = process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org";
+        const url = getRpcUrl(loadDeployedAddresses());
         if (!unreachableSince) {
           unreachableSince = Date.now();
           logger.warn(

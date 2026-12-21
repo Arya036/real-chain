@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "./PropertyToken.sol";
 
@@ -26,6 +27,10 @@ import "./PropertyToken.sol";
  *  - Share = (balanceAt(user, snapshotTime) / totalSupplyAt(snapshotTime)) * epochAmount
  */
 contract RentalDistribution is Ownable, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    uint256 public constant MIN_DEPOSIT_AMOUNT = 1e6; // 1 USDC minimum to prevent epoch-spam griefing
+
     PropertyToken public immutable propertyToken;
     IERC20 public immutable usdc;
 
@@ -61,10 +66,10 @@ contract RentalDistribution is Ownable, ReentrancyGuard {
      * @dev snapshotTime = block.timestamp - 1 so all users have their balances
      *      captured BEFORE this deposit transaction (preventing same-block manipulation).
      */
-    function depositRental(uint256 amount) external {
-        require(amount > 0, "Amount must be > 0");
+    function depositRental(uint256 amount) external onlyOwner nonReentrant {
+        require(amount >= MIN_DEPOSIT_AMOUNT, "Minimum deposit is 1 USDC");
 
-        usdc.transferFrom(msg.sender, address(this), amount);
+        usdc.safeTransferFrom(msg.sender, address(this), amount);
 
         // Snapshot the second BEFORE this deposit so no same-block buy can claim
         uint48 snapshotTime = block.timestamp > 0
@@ -133,7 +138,7 @@ contract RentalDistribution is Ownable, ReentrancyGuard {
         uint256 share = (userBalance * epoch.totalAmount) / supply;
         require(share > 0, "Nothing to claim");
 
-        usdc.transfer(msg.sender, share);
+        usdc.safeTransfer(msg.sender, share);
         emit DividendClaimed(msg.sender, epochIndex, share);
     }
 
@@ -156,7 +161,7 @@ contract RentalDistribution is Ownable, ReentrancyGuard {
         }
 
         require(totalPayout > 0, "Nothing to claim");
-        usdc.transfer(msg.sender, totalPayout);
+        usdc.safeTransfer(msg.sender, totalPayout);
 
         emit AllDividendsClaimed(msg.sender, totalPayout, epochsClaimed);
     }

@@ -36,3 +36,13 @@ hardhat-node.log
 hardhat-node.err.log
 .tmp-status.ps1
 .env.baseSepolia
+backend/.data/
+
+# Local study guides, scratch docs & exported diagrams
+PROJECT_ARCHITECTURE_AND_RESUME_GUIDE.*
+SDE_INTERVIEW_GUIDE.md
+DOCUMENTATION.md
+PROJECT_EXPLAINED.txt
+docs/diagrams/
+docs/**/*.svg
+/*.svg

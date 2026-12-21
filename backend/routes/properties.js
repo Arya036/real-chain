@@ -3,6 +3,7 @@ const router = express.Router();
 const Property = require("../models/Property");
 const Holding = require("../models/Holding");
 const Epoch = require("../models/Epoch");
+const fallbackStore = require("../utils/fallbackStore");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // /api/properties — frontend-shaped responses.
@@ -57,6 +58,7 @@ function shape(p, extras = {}) {
 
 // ── GET /api/properties — List all properties ────────────────────────────────
 router.get("/", async (req, res) => {
+  if (!fallbackStore.isDbConnected()) return res.json([]);
   try {
     const filter = {};
     if (req.query.owner) filter.owner = String(req.query.owner).toLowerCase();
@@ -67,35 +69,38 @@ router.get("/", async (req, res) => {
   }
 });
 
-// ── GET /api/properties/:id — Get single property ────────────────────────────
-router.get("/:id", async (req, res) => {
-  try {
-    const property = await Property.findOne({ propertyId: Number(req.params.id) });
-    if (!property) return res.status(404).json({ error: "Property not found" });
-    // Cheap holder count alongside the property metadata.
-    let holderCount = null;
-    try { holderCount = await Holding.countDocuments({ propertyId: property.propertyId, balance: { $ne: "0" } }); }
-    catch { /* indexer not running — leave null */ }
-    res.json(shape(property, { holderCount }));
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
 // ── POST /api/properties/sync — Trigger on-chain sync ────────────────────────
 // Manual sync endpoint. The indexer maintains the same data continuously when
 // ENABLE_INDEXER=true; this exists for one-shot bootstrapping.
 router.post("/sync", async (req, res) => {
+  if (!fallbackStore.isDbConnected()) {
+    return res.status(503).json({
+      error: "Database not connected",
+      hint: "Start MongoDB or set MONGODB_URI in .env to sync properties",
+    });
+  }
   try {
     const { ethers } = require("ethers");
-    const rpcUrl = process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org";
-    const provider = new ethers.JsonRpcProvider(rpcUrl);
+    const path = require("path");
+    const fs = require("fs");
 
-    let addresses;
-    try { addresses = require("../../deployed-addresses.json"); }
-    catch {
+    const addrPath = path.resolve(__dirname, "../../deployed-addresses.json");
+    if (!fs.existsSync(addrPath)) {
       return res.status(400).json({ error: "deployed-addresses.json not found. Deploy contracts first." });
     }
+    const addresses = JSON.parse(fs.readFileSync(addrPath, "utf8"));
+    if (!addresses.factory) {
+      return res.status(400).json({ error: "No factory address in deployed-addresses.json" });
+    }
+
+    const isLocal = String(addresses.network || "").toLowerCase() === "localhost" ||
+      String(addresses.network || "").toLowerCase() === "hardhat";
+    const rpcUrl = isLocal
+      ? (process.env.LOCAL_RPC_URL || "http://127.0.0.1:8545")
+      : (process.env.BASE_SEPOLIA_RPC_URL || "https://sepolia.base.org");
+    const provider = new ethers.JsonRpcProvider(rpcUrl);
+    const network = await provider.getNetwork();
+    const chainId = Number(network.chainId);
 
     const factoryABI = [
       "function getPropertiesCount() view returns (uint256)",
@@ -111,7 +116,7 @@ router.post("/sync", async (req, res) => {
     for (let i = 0; i < count; i++) {
       const p = await factory.properties(i);
       const ownerAddr = (p.owner || "").toLowerCase();
-      let totalSupply = null, ownerSupply = 0n, pricePerToken = null;
+      let totalSupply = null, ownerSupply = null, pricePerToken = null;
       try {
         const t = new ethers.Contract(p.propertyToken, tokenABI, provider);
         const m = new ethers.Contract(p.marketplace, marketABI, provider);
@@ -121,12 +126,11 @@ router.post("/sync", async (req, res) => {
           m.pricePerToken(),
         ]);
         totalSupply = Number(ethers.formatEther(ts));
-        ownerSupply = ob;
+        ownerSupply = Number(ethers.formatEther(ob));
         pricePerToken = Number(ppt) / 1e6;
       } catch { /* leave nulls — chain unreachable */ }
-      const tokensRemaining = totalSupply != null
-        ? Math.max(0, totalSupply - Number(ethers.formatEther(ownerSupply)))
-        : null;
+      // tokensRemaining = owner's unsold primary supply (matches Home.jsx)
+      const tokensRemaining = ownerSupply != null ? Math.max(0, ownerSupply) : null;
       const doc = await Property.findOneAndUpdate(
         { propertyId: i },
         {
@@ -138,25 +142,47 @@ router.post("/sync", async (req, res) => {
           rentalAddress: p.rentalDistribution,
           marketAddress: p.marketplace,
           owner: ownerAddr,
-          ...(totalSupply != null ? { totalSupply, availableSupply: tokensRemaining, tokensRemaining } : {}),
+          chainId,
+          ...(totalSupply != null ? { totalSupply } : {}),
+          ...(tokensRemaining != null ? { availableSupply: tokensRemaining, tokensRemaining } : {}),
           ...(pricePerToken != null ? { pricePerToken } : {}),
         },
-        { upsert: true, returnDocument: "after" }
+        { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
       );
       synced.push(shape(doc));
     }
 
-    res.json({ message: `Synced ${synced.length} properties`, properties: synced });
+    res.json({ ok: true, synced: synced.length, chainId, message: `Synced ${synced.length} properties`, properties: synced });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
 // ── GET /api/properties/owner/:wallet — Properties owned by a wallet ─────────
+// Placed BEFORE /:id so Express resolves static prefix unambiguously.
 router.get("/owner/:wallet", async (req, res) => {
+  if (!fallbackStore.isDbConnected()) return res.json([]);
   try {
     const properties = await Property.find({ owner: req.params.wallet.toLowerCase() });
     res.json(properties.map((p) => shape(p)));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── GET /api/properties/:id — Get single property ────────────────────────────
+router.get("/:id", async (req, res) => {
+  if (!fallbackStore.isDbConnected()) {
+    return res.status(404).json({ error: "Property cache unavailable (MongoDB disconnected)" });
+  }
+  try {
+    const property = await Property.findOne({ propertyId: Number(req.params.id) });
+    if (!property) return res.status(404).json({ error: "Property not found" });
+    // Cheap holder count alongside the property metadata.
+    let holderCount = null;
+    try { holderCount = await Holding.countDocuments({ propertyId: property.propertyId, balance: { $ne: "0" } }); }
+    catch { /* indexer not running — leave null */ }
+    res.json(shape(property, { holderCount }));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -167,6 +193,9 @@ router.get("/owner/:wallet", async (req, res) => {
 //   { count: <distinct holders>, holders: [{ wallet, balance, balanceFormatted, sharePct, updatedAt }] }
 // `count` lets the Marketplace card render a holder badge in O(1).
 router.get("/:id/holders", async (req, res) => {
+  if (!fallbackStore.isDbConnected()) {
+    return res.json({ count: 0, holders: [] });
+  }
   try {
     const propertyId = Number(req.params.id);
     const limit = Math.min(parseInt(req.query.limit) || 10, 50);
@@ -209,6 +238,12 @@ router.get("/:id/holders", async (req, res) => {
 // No auth guard — property ownership is established on-chain; the frontend
 // only calls this after a successful tx from the owner wallet.
 router.patch("/:id/image", async (req, res) => {
+  if (!fallbackStore.isDbConnected()) {
+    return res.status(503).json({
+      error: "Database not connected",
+      hint: "Start MongoDB or set MONGODB_URI in .env to save property images",
+    });
+  }
   try {
     const { imageUrl } = req.body;
     if (!imageUrl || typeof imageUrl !== "string") {
@@ -230,120 +265,98 @@ router.patch("/:id/image", async (req, res) => {
   }
 });
 
-// ── POST /api/properties/sync — Resync chain → MongoDB ──────────────────────
-// One-click re-read all on-chain properties from the Factory contract into
-// MongoDB. Useful after a Hardhat node restart (which wipes in-memory state).
-// Falls back to a direct RPC call even when the indexer is disabled.
-router.post("/sync", async (req, res) => {
-  try {
-    const { ethers } = require("ethers");
-    const path = require("path");
-    const fs = require("fs");
-
-    // Read deployed addresses
-    const addrPath = path.resolve(__dirname, "../../deployed-addresses.json");
-    if (!fs.existsSync(addrPath)) {
-      return res.status(400).json({ error: "deployed-addresses.json not found. Run deploy first." });
-    }
-    const addrs = JSON.parse(fs.readFileSync(addrPath, "utf8"));
-    if (!addrs.factory) {
-      return res.status(400).json({ error: "No factory address in deployed-addresses.json" });
-    }
-
-    const rpcUrl = process.env.BASE_SEPOLIA_RPC_URL || "http://127.0.0.1:8545";
-    const provider = new ethers.JsonRpcProvider(rpcUrl);
-    const network = await provider.getNetwork();
-    const chainId = Number(network.chainId);
-
-    const ABI = [
-      "function getPropertiesCount() view returns (uint256)",
-      "function properties(uint256) view returns (string name,string location,uint256 valueInr,address propertyToken,address rentalDistribution,address marketplace,address owner)",
-    ];
-    const factory = new ethers.Contract(addrs.factory, ABI, provider);
-    const count = Number(await factory.getPropertiesCount());
-
-    let synced = 0;
-    for (let i = 0; i < count; i++) {
-      const p = await factory.properties(i);
-      await Property.findOneAndUpdate(
-        { propertyId: i },
-        {
-          propertyId: i,
-          name: p.name,
-          location: p.location,
-          totalValue: Number(p.valueInr),
-          tokenAddress: p.propertyToken,
-          rentalAddress: p.rentalDistribution,
-          marketAddress: p.marketplace,
-          owner: p.owner.toLowerCase(),
-          chainId,
-        },
-        { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
-      );
-      synced++;
-    }
-
-    res.json({ ok: true, synced, chainId });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+function formatEpoch(e) {
+  return {
+    id: e.epochIndex,
+    total: e.amountRaw || String(Math.round(Number(e.amount || 0) * 1e6)),
+    totalFormatted: Number(e.amount || 0),
+    ts: e.timestamp,
+    txHash: e.txHash || null,
+    depositor: e.depositor || null,
+    monthLabel: e.monthLabel || null,
+    grossRent: e.grossRent ?? null,
+    maintenanceCost: e.maintenanceCost ?? 0,
+    managementFee: e.managementFee ?? 0,
+    note: e.note || null,
+  };
+}
 
 // ── GET /api/properties/:id/epochs — List epochs for a property ─────────────
 router.get("/:id/epochs", async (req, res) => {
   try {
     const propertyId = Number(req.params.id);
     const limit = Math.min(parseInt(req.query.limit) || 50, 100);
+    if (!fallbackStore.isDbConnected()) {
+      return res.json(fallbackStore.listEpochs(propertyId, limit).map(formatEpoch));
+    }
     const epochs = await Epoch.find({ propertyId })
       .sort({ epochIndex: -1 })
       .limit(limit)
       .lean();
-    res.json(epochs.map((e) => ({
-      id: e.epochIndex,
-      total: e.amountRaw || String(Math.round(e.amount * 1e6)),
-      totalFormatted: e.amount,
-      ts: e.timestamp,
-      txHash: e.txHash,
-    })));
+    res.json(epochs.map(formatEpoch));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
 // ── POST /api/properties/:id/epochs — Record a new epoch (fast-path) ────────
-// Called by the frontend immediately after a successful depositRental tx.
-// This is the fast-path so the "Recent epochs" table updates instantly,
-// without waiting for the background indexer to pick up the chain event.
+// Called by the frontend immediately after a successful depositRental tx (or
+// when attaching/updating an itemized rent statement on an existing epoch).
 router.post("/:id/epochs", async (req, res) => {
   try {
     const propertyId = Number(req.params.id);
-    const { epochIndex, amount, amountRaw, timestamp, txHash, depositor } = req.body;
+    const {
+      epochIndex, amount, amountRaw, timestamp, txHash, depositor,
+      monthLabel, grossRent, maintenanceCost, managementFee, note,
+    } = req.body;
     if (epochIndex == null || amount == null || timestamp == null) {
       return res.status(400).json({ error: "epochIndex, amount, and timestamp are required" });
     }
+    const update = {
+      propertyId,
+      epochIndex: Number(epochIndex),
+      amount: Number(amount),
+      amountRaw: amountRaw || String(Math.round(Number(amount) * 1e6)),
+      timestamp: Number(timestamp),
+      txHash: txHash || null,
+      depositor: depositor ? String(depositor).toLowerCase() : null,
+    };
+    if (monthLabel != null && String(monthLabel).trim()) update.monthLabel = String(monthLabel).trim().slice(0, 60);
+    if (grossRent != null && Number.isFinite(Number(grossRent))) update.grossRent = Number(grossRent);
+    if (maintenanceCost != null && Number.isFinite(Number(maintenanceCost))) update.maintenanceCost = Number(maintenanceCost);
+    if (managementFee != null && Number.isFinite(Number(managementFee))) update.managementFee = Number(managementFee);
+    if (note != null && String(note).trim()) update.note = String(note).trim().slice(0, 400);
+
+    // Always mirror into fallbackStore so local dev works seamlessly across Mongo toggles
+    const fallbackDoc = fallbackStore.upsertEpoch(propertyId, update);
+
+    if (!fallbackStore.isDbConnected()) {
+      return res.json({
+        ok: true,
+        source: "fallback",
+        epoch: formatEpoch(fallbackDoc),
+      });
+    }
+
+    const existing = await Epoch.findOne({ propertyId, epochIndex: Number(epochIndex) }).lean();
     const epoch = await Epoch.findOneAndUpdate(
       { propertyId, epochIndex: Number(epochIndex) },
-      {
-        propertyId,
-        epochIndex: Number(epochIndex),
-        amount: Number(amount),
-        amountRaw: amountRaw || String(Math.round(Number(amount) * 1e6)),
-        timestamp: Number(timestamp),
-        txHash: txHash || null,
-        depositor: depositor ? String(depositor).toLowerCase() : null,
-      },
+      update,
       { upsert: true, returnDocument: "after" }
     );
-    // Also bump epochCount + totalRentDeposited on the Property doc
-    await Property.findOneAndUpdate(
-      { propertyId },
-      {
-        $max: { epochCount: Number(epochIndex) + 1 },
-        $inc: { totalRentDeposited: Number(amount) },
-        lastDepositAt: new Date(Number(timestamp) * 1000),
-      }
-    );
-    res.json({ ok: true, epoch: { id: epoch.epochIndex, total: epoch.amountRaw, ts: epoch.timestamp } });
+    // Only bump totalRentDeposited on first insert of this epoch (never double-count statement edits)
+    const propUpdate = {
+      $max: { epochCount: Number(epochIndex) + 1 },
+      lastDepositAt: new Date(Number(timestamp) * 1000),
+    };
+    if (!existing) {
+      propUpdate.$inc = { totalRentDeposited: Number(amount) };
+    }
+    await Property.findOneAndUpdate({ propertyId }, propUpdate);
+    res.json({
+      ok: true,
+      epoch: formatEpoch(epoch),
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

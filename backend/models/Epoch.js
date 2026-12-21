@@ -15,9 +15,15 @@ const EpochSchema = new mongoose.Schema({
   amount:       { type: Number, required: true },    // human USDC (6dp already divided)
   amountRaw:    { type: String, default: null },      // raw uint256 string for precision
   timestamp:    { type: Number, required: true },     // unix seconds from chain
-  txHash:       { type: String, default: null },
-  depositor:    { type: String, default: null },      // owner wallet (lowercase)
-  chainId:      { type: Number, default: 84532 },
+  txHash:          { type: String, default: null },
+  depositor:       { type: String, default: null },      // owner wallet (lowercase)
+  // Optional itemized monthly rent breakdown (Proof-of-Yield slip)
+  monthLabel:      { type: String, default: null },
+  grossRent:       { type: Number, default: null },
+  maintenanceCost: { type: Number, default: 0 },
+  managementFee:   { type: Number, default: 0 },
+  note:            { type: String, default: null },
+  chainId:         { type: Number, default: 84532 },
 }, {
   timestamps: true,
 });

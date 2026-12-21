@@ -27,46 +27,55 @@ async function main() {
   console.log("PropertyFactory deployed to:", factoryAddr);
   console.log("Distribution mode:", useV2 ? "V2 (constant-time claims)" : "V1 (epoch-loop claims)");
 
-  // ── Step 3: Create 2 Mock Properties ─────────────────────────────────────
+  // ── Step 3: Create 2 Realistic Properties ────────────────────────────────
   console.log("\n[3/3] Creating initial properties...");
   // Price per token in USDC (6 decimals):
-  // TESTING MODE: super cheap so you can test with almost no balance
-  const PRICE_1 = 100n;          // 0.0001 USDC / token  (100 micro-USDC)
-  const PRICE_2 = 500n;          // 0.0005 USDC / token  (500 micro-USDC)
+  const PRICE_1 = 10_000_000n;   // $10.00 USDC / token (100 tokens = $1,000 demo tranche)
+  const PRICE_2 = 25_000_000n;   // $25.00 USDC / token (100 tokens = $2,500 demo tranche)
 
   let tx1 = useV2
     ? await factory.createPropertyWithMode(
         "Palm Heights Residency",
         "Bandra West, Mumbai",
-        10_000n,            // valueInr — tiny for testing
+        1_00_00_00_000n,   // ₹1 Cr in paise
         PRICE_1,
         true
       )
     : await factory.createProperty(
         "Palm Heights Residency",
         "Bandra West, Mumbai",
-        10_000n,
+        1_00_00_00_000n,   // ₹1 Cr in paise
         PRICE_1
       );
   await tx1.wait();
-  console.log("  -> Palm Heights created! (0.0001 USDC/token)");
+  console.log("  -> Palm Heights Residency created! ($10.00 USDC/token, ₹1 Cr)");
 
   let tx2 = useV2
     ? await factory.createPropertyWithMode(
         "Ocean View Villas",
         "Goa, India",
-        50_000n,            // valueInr — tiny for testing
+        2_50_00_00_000n,   // ₹2.5 Cr in paise
         PRICE_2,
         true
       )
     : await factory.createProperty(
         "Ocean View Villas",
         "Goa, India",
-        50_000n,
+        2_50_00_00_000n,   // ₹2.5 Cr in paise
         PRICE_2
       );
   await tx2.wait();
-  console.log("  -> Ocean View Villas created! (0.0005 USDC/token)");
+  console.log("  -> Ocean View Villas created! ($25.00 USDC/token, ₹2.5 Cr)");
+
+  // Auto-approve both Marketplaces so primary sales work immediately
+  console.log("\n[3b] Approving marketplaces for primary token supply...");
+  for (let i = 0; i < 2; i++) {
+    const p = await factory.properties(i);
+    const pt = await ethers.getContractAt("PropertyToken", p.propertyToken, deployer);
+    const appTx = await pt.approve(p.marketplace, ethers.MaxUint256);
+    await appTx.wait();
+    console.log(`  -> Approved Marketplace for #${i} (${p.name})`);
+  }
 
   // ── Summary ───────────────────────────────────────────────────────────────
   console.log("\n╔══════════════════════════════════════════════════════════╗");

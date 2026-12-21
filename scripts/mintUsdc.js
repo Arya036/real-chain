@@ -19,7 +19,7 @@
 const { ethers, network } = require("hardhat");
 
 // Deployed MockUSDC address on Base Sepolia (from .env)
-const BASE_SEPOLIA_USDC = process.env.VITE_MOCK_USDC_ADDRESS || "0xc90610277191F7Dbe7Ddf18319Bd28D3aAAe9a38";
+const BASE_SEPOLIA_USDC = process.env.VITE_MOCK_USDC_ADDRESS || "0xB662899df58B6422d2001a7F6e3964541298B4cC";
 
 // Fallback to deployed-addresses.json for localhost
 let USDC_ADDRESS;

@@ -15,7 +15,7 @@ import TransactionReceipt from "../components/TransactionReceipt";
 // ─────────────────────────────────────────────────────────────────────────────
 
 const ACTIONS = ["all", "claim", "buy", "deposit", "listing", "cancel"];
-const GAS = ["all", "ugf", "eth"];
+const GAS = ["all", "eth", "sandbox"];
 
 function downloadCsv(rows) {
   const header = "Date,Action,Wallet,Amount (USDC),Gas Method,Tx Hash\n";

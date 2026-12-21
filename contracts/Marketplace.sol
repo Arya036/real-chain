@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "./PropertyToken.sol";
 
@@ -20,6 +21,8 @@ import "./PropertyToken.sol";
  *  - Checks-Effects-Interactions pattern enforced throughout
  */
 contract Marketplace is Ownable, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
     PropertyToken public immutable propertyToken;
     IERC20 public immutable usdc;
 
@@ -85,6 +88,7 @@ contract Marketplace is Ownable, ReentrancyGuard {
         uint256 cost = amount * pricePerToken;
 
         address ownerAddr = owner();
+        require(msg.sender != ownerAddr, "Cannot buy from yourself");
         require(
             propertyToken.allowance(ownerAddr, address(this)) >= tokenUnits,
             "Owner must approve marketplace for tokens"
@@ -93,7 +97,7 @@ contract Marketplace is Ownable, ReentrancyGuard {
 
         // CEI: state check done; execute transfers
         // 1. Pull USDC from buyer
-        usdc.transferFrom(msg.sender, ownerAddr, cost);
+        usdc.safeTransferFrom(msg.sender, ownerAddr, cost);
         // 2. Push tokens to buyer
         propertyToken.transferFrom(ownerAddr, msg.sender, tokenUnits);
 
@@ -152,7 +156,7 @@ contract Marketplace is Ownable, ReentrancyGuard {
         listing.active = false;
 
         // Transfer USDC from buyer to seller
-        usdc.transferFrom(msg.sender, listing.seller, cost);
+        usdc.safeTransferFrom(msg.sender, listing.seller, cost);
         // Transfer PROP tokens from seller to buyer
         propertyToken.transferFrom(listing.seller, msg.sender, listing.amount);
 
@@ -185,5 +189,19 @@ contract Marketplace is Ownable, ReentrancyGuard {
     {
         Listing storage l = listings[id];
         return (l.seller, l.amount, l.price, l.active);
+    }
+
+    /**
+     * @notice Non-custodial fillability check (preserves ERC20Votes checkpoints on the seller).
+     * @dev Returns false if cancelled, or if the seller moved tokens / revoked allowance.
+     */
+    function isListingFillable(uint256 id) external view returns (bool) {
+        if (id >= listings.length) return false;
+        Listing storage l = listings[id];
+        return (
+            l.active &&
+            propertyToken.balanceOf(l.seller) >= l.amount &&
+            propertyToken.allowance(l.seller, address(this)) >= l.amount
+        );
     }
 }

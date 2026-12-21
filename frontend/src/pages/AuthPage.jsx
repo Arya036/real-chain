@@ -13,11 +13,11 @@ const ROLE_OPTIONS = [
     body: "Set a receiving wallet, launch properties, deposit rent, and manage tokenized supply.",
   },
   {
-    id: "tenant",
+    id: "investor",
     label: "Investor",
     icon: "coins",
     title: "Investor",
-    body: "Buy property tokens, earn passive rental income, and claim rent gaslessly via UGF.",
+    body: "Buy property tokens, earn snapshot-secured rental income, and trade anytime on Base Sepolia.",
   },
 ];
 

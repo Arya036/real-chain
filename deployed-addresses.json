@@ -1,7 +1,10 @@
 {
   "network": "baseSepolia",
   "distributionMode": "v1",
-  "mockUsdc": "0x58C70df4e4fF30A951f6F5a49e50333a4e436265",
-  "factory": "0x21399e2EfefF91D785E49722982d0fBd6cE70Ed1",
-  "deployedAt": "2026-05-23T15:26:12.779Z"
+  "mockUsdc": "0xB662899df58B6422d2001a7F6e3964541298B4cC",
+  "factory": "0x07E57389099040B7d86126BA4ef7a859AD0710B7",
+  "deployedAt": "2026-12-20T14:28:05.006Z",
+  "demoInvestor": "0xecb8f426f558bdA4019BDf2a2a8a464D5518B7f8",
+  "demoOwner": "0x6fd2a4eF6C7f8a2825bf5B9Ec5CE091235495ed3",
+  "seededAt": "2026-12-20T14:28:49.135Z"
 }

@@ -23,8 +23,8 @@ import OnboardingChecklist from "../components/OnboardingChecklist";
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function InvestorDashboard() {
-  const { account, connect, getReadFactory, getReadPropertyContracts, getPropertyContracts, fmtUsdc, fmtProp, fmtAddr, refreshUsdcBalance } = useWeb3();
-  const { ugfExecute, ugfApprove, isUGFEnabled, logTx } = useUGF();
+  const { account, connect, isSandbox, getReadFactory, getReadPropertyContracts, getPropertyContracts, fmtUsdc, fmtProp, fmtAddr, refreshUsdcBalance } = useWeb3();
+  const { ugfExecute, ugfApprove, logTx } = useUGF();
   const { toast } = useToast();
   const navigate = useNavigate();
 
@@ -41,7 +41,7 @@ export default function InvestorDashboard() {
       // Fetch P&L stats from backend
       fetch(`${BACKEND_URL}/api/transactions/stats/${account}`)
         .then(r => r.ok ? r.json() : null)
-        .then(d => { if (d) setWalletStats(d); })
+        .then(d => { if (d && !Array.isArray(d) && typeof d === "object") setWalletStats(d); })
         .catch(() => {});
     } else { setItems([]); setLoading(false); }
   }, [account]);
@@ -99,38 +99,48 @@ export default function InvestorDashboard() {
             : 0;
           list.push({ id: i, property: p, balance: bal, pending, totalSupply, pricePerToken, myListings });
 
-          // Fetch epoch history for the portfolio chart — try API first
-          let propertyEpochs = [];
-          try {
-            const apiRes = await fetch(`${BACKEND_URL}/api/properties/${i}/epochs?limit=50`);
-            if (apiRes.ok) {
-              const apiEpochs = await apiRes.json();
-              if (apiEpochs.length > 0) {
-                propertyEpochs = apiEpochs.map((e) => ({
-                  propertyName: p.name,
-                  id: e.id,
-                  total: BigInt(e.total),
-                  ts: e.ts,
-                  ownershipPct,
-                }));
-              }
-            }
-          } catch { /* API unavailable */ }
+          // Fetch on-chain epoch history AND merge off-chain itemized rent statements
+          const apiEpochs = await fetch(`${BACKEND_URL}/api/properties/${i}/epochs?limit=50`)
+            .then((r) => (r.ok ? r.json() : []))
+            .catch(() => []);
+          const metaById = new Map(
+            (Array.isArray(apiEpochs) ? apiEpochs : []).map((e) => [Number(e.id), e])
+          );
 
-          // Fallback: read from chain if API returned nothing
-          if (propertyEpochs.length === 0) {
-            for (let j = 0; j < Math.min(Number(epochCount), 50); j++) {
-              try {
-                const [total, , ts] = await rental.getEpoch(j);
-                propertyEpochs.push({
-                  propertyName: p.name,
-                  id: j,
-                  total,
-                  ts: Number(ts),
-                  ownershipPct,
-                });
-              } catch { /* skip bad epochs */ }
-            }
+          const propertyEpochs = [];
+          const totalEpochsNum = Math.min(Number(epochCount), 50);
+          for (let j = 0; j < totalEpochsNum; j++) {
+            try {
+              const [[total, snapshotTime, ts], isClaimed] = await Promise.all([
+                rental.getEpoch(j),
+                rental.claimed(j, account),
+              ]);
+              const meta = metaById.get(j) || {};
+              let myShare = (total * bal) / (totalSupply > 0n ? totalSupply : 1n);
+              const snapNum = Number(snapshotTime);
+              if (snapNum > 0) {
+                try {
+                  const [snapBal, snapSup] = await Promise.all([
+                    token.getPastVotes(account, snapNum),
+                    token.getPastTotalSupply(snapNum),
+                  ]);
+                  if (snapSup > 0n) myShare = (snapBal * total) / snapSup;
+                } catch { /* fallback to current share estimate */ }
+              }
+              propertyEpochs.push({
+                propertyName: p.name,
+                id: j,
+                total,
+                myShare,
+                ts: Number(ts),
+                isClaimed,
+                ownershipPct,
+                monthLabel: meta.monthLabel || null,
+                grossRent: meta.grossRent ?? null,
+                maintenanceCost: meta.maintenanceCost ?? 0,
+                note: meta.note || null,
+              });
+            } catch { /* skip bad epochs */ }
           }
           allEpochs.push(...propertyEpochs);
         }
@@ -156,24 +166,30 @@ export default function InvestorDashboard() {
         it.property.rentalDistribution,
         RENTAL_DISTRIBUTION_ABI,
         "claimAll",
-        []
+        [],
+        { propertyId: it.id }
       );
       const txHash = receipt?.hash || receipt?.transactionHash || null;
       const amountUsd = Number(it.pending) / 1e6;
+      const gasMethod = isSandbox ? "sandbox" : "eth";
+      const unclaimedEpochIds = portfolioEpochs
+        .filter((e) => e.propertyName === it.property?.name && !e.isClaimed && e.myShare > 0n)
+        .map((e) => e.id);
       logTx({
         txHash,
         type: "claim",
         propertyId: it.id,
         amount: amountUsd,
-        gasMethod: isUGFEnabled ? "ugf" : "eth",
-        gasCostUsd: isUGFEnabled ? Number((amountUsd * 0.0001).toFixed(4)) : null,
+        epochIds: unclaimedEpochIds,
+        gasMethod,
+        gasCostUsd: isSandbox ? 0 : null,
       });
 
       // Show receipt
       setClaimReceipt({
         amount: amountUsd,
         propertyName: it.property?.name || `Property #${it.id}`,
-        gasMethod: isUGFEnabled ? "ugf" : "eth",
+        gasMethod,
         txHash,
         time: new Date().toLocaleTimeString(),
       });
@@ -184,10 +200,7 @@ export default function InvestorDashboard() {
       await load();
     } catch (e) {
       const msg = e?.reason || e?.message || "Transaction failed";
-      const hint = !isUGFEnabled
-        ? "you need ETH for gas. Toggle UGF on to pay gas in Mock USD."
-        : msg;
-      toast.error("Claim failed", { msg: hint.slice(0, 180) });
+      toast.error("Claim failed", { msg: msg.slice(0, 180) });
     } finally {
       setClaimingId(null);
     }
@@ -204,7 +217,7 @@ export default function InvestorDashboard() {
     return (
       <ConnectGate
         title="Connect to claim your rent"
-        message="Sign in with MetaMask to see your holdings and claim USDC dividends. Gas is paid in Mock USD — no ETH needed."
+        message="Use 1-Click Sandbox Mode in the top bar or connect MetaMask to view holdings and claim USDC rent on Base Sepolia."
       />
     );
   }
@@ -232,7 +245,7 @@ export default function InvestorDashboard() {
         <div className="page-header-row">
           <div>
             <h1>Your <span className="accent">portfolio</span></h1>
-            <p>One click claims every pending rent payment across your properties — gas settled in Mock USD.</p>
+            <p>One click claims every pending rent payment across your properties on Base Sepolia L2.</p>
           </div>
           <div className="flex gap-3 items-center">
             <span className="role-badge is-investor"><Icon name="users" size={12} /> Investor</span>
@@ -327,7 +340,7 @@ export default function InvestorDashboard() {
                 args={[]}
               />
               <div className="text-xs text-muted" style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 6 }}>
-                <Icon name="info" size={11} /> Comparing native gas vs UGF-sponsored gas for the same call.
+                <Icon name="info" size={11} /> Live Base Sepolia L2 fee estimate for claimAll().
               </div>
             </div>
           )}
@@ -361,7 +374,7 @@ export default function InvestorDashboard() {
                     onRefresh={load}
                     ugfExecute={ugfExecute}
                     ugfApprove={ugfApprove}
-                    isUGFEnabled={isUGFEnabled}
+                    isSandbox={isSandbox}
                     logTx={logTx}
                     toast={toast}
                     epochs={portfolioEpochs.filter(e => e.propertyName === it.property.name)}
@@ -402,7 +415,7 @@ export default function InvestorDashboard() {
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, fontSize: 12, color: "#065f46" }}>
                 <div><span style={{ opacity: 0.7 }}>Property:</span> <strong>{claimReceipt.propertyName}</strong></div>
-                <div><span style={{ opacity: 0.7 }}>Gas:</span> <strong>{claimReceipt.gasMethod === "ugf" ? "Mock USD (UGF) ⚡" : "ETH"}</strong></div>
+                <div><span style={{ opacity: 0.7 }}>Execution:</span> <strong>{claimReceipt.gasMethod === "sandbox" ? "Sandbox Testnet Signer" : "Base Sepolia L2 (ETH)"}</strong></div>
               </div>
               {claimReceipt.txHash && (
                 <div style={{ marginTop: 8, fontSize: 10, color: "#047857", wordBreak: "break-all" }}>
@@ -418,7 +431,7 @@ export default function InvestorDashboard() {
   );
 }
 
-function HoldingCard({ item, fmtUsdc, fmtProp, isClaiming, onClaim, onRefresh, ugfExecute, ugfApprove, isUGFEnabled, logTx, toast, epochs = [] }) {
+function HoldingCard({ item, fmtUsdc, fmtProp, isClaiming, onClaim, onRefresh, ugfExecute, ugfApprove, isSandbox, logTx, toast, epochs = [] }) {
   const { property: p, balance, pending, totalSupply, pricePerToken, myListings = [] } = item;
   const pct = (Number(ethers.formatEther(balance)) / 100) * 100;
   const balanceNum = Number(ethers.formatEther(balance));
@@ -435,12 +448,16 @@ function HoldingCard({ item, fmtUsdc, fmtProp, isClaiming, onClaim, onRefresh, u
     const priceVal = BigInt(Math.floor(parseFloat(listPrice) * 1e6));
     setBusy("create");
     try {
-      toast.info("Step 1/2 — Approving PROP", { msg: "Confirm in MetaMask to allow token transfer." });
-      await ugfApprove(p.propertyToken, p.marketplace, amount * BigInt(1e18));
-      toast.info("Step 2/2 — Creating listing", { msg: "Confirm in MetaMask to list tokens." });
-      const receipt = await ugfExecute(p.marketplace, MARKETPLACE_ABI, "createListing", [amount, priceVal]);
+      if (!isSandbox) {
+        toast.info("Step 1/2 — Approving PROP", { msg: "Confirm in wallet to allow token transfer." });
+        await ugfApprove(p.propertyToken, p.marketplace, amount * BigInt(1e18), { propertyId: item.id });
+      }
+      toast.info(isSandbox ? "Creating listing (Sandbox)" : "Step 2/2 — Creating listing", {
+        msg: isSandbox ? "Server wallet is executing on Base Sepolia…" : "Confirm in wallet to list tokens.",
+      });
+      const receipt = await ugfExecute(p.marketplace, MARKETPLACE_ABI, "createListing", [amount, priceVal], { propertyId: item.id });
       const txHash = receipt?.hash || receipt?.transactionHash || null;
-      logTx({ txHash, type: "listing", propertyId: item.id, amount: parseFloat(listAmount) * parseFloat(listPrice), tokenAmount: Number(amount), gasMethod: isUGFEnabled ? "ugf" : "eth" });
+      logTx({ txHash, type: "listing", propertyId: item.id, amount: parseFloat(listAmount) * parseFloat(listPrice), tokenAmount: Number(amount), gasMethod: isSandbox ? "sandbox" : "eth" });
       toast.success("Listing live", { msg: `${listAmount} PROP @ $${listPrice} each.` });
       setListAmount(""); setListPrice(""); setShowSellForm(false);
       onRefresh();
@@ -452,9 +469,9 @@ function HoldingCard({ item, fmtUsdc, fmtProp, isClaiming, onClaim, onRefresh, u
   async function handleCancelListing(listingId) {
     setBusy(`cancel-${listingId}`);
     try {
-      const receipt = await ugfExecute(p.marketplace, MARKETPLACE_ABI, "cancelListing", [listingId]);
+      const receipt = await ugfExecute(p.marketplace, MARKETPLACE_ABI, "cancelListing", [listingId], { propertyId: item.id });
       const txHash = receipt?.hash || receipt?.transactionHash || null;
-      logTx({ txHash, type: "cancel", propertyId: item.id, amount: 0, gasMethod: isUGFEnabled ? "ugf" : "eth" });
+      logTx({ txHash, type: "cancel", propertyId: item.id, amount: 0, gasMethod: isSandbox ? "sandbox" : "eth" });
       toast.success("Listing cancelled");
       onRefresh();
     } catch (e) {
@@ -500,6 +517,46 @@ function HoldingCard({ item, fmtUsdc, fmtProp, isClaiming, onClaim, onRefresh, u
             From your {fmtProp(balance)} PROP · {pct.toFixed(1)}% ownership
           </div>
         </div>
+
+        {/* Latest rent statement snapshot */}
+        {epochs.length > 0 && (() => {
+          const latest = epochs.slice().sort((a, b) => b.id - a.id)[0];
+          const hasStatement = Boolean(latest.monthLabel || latest.grossRent != null || latest.note);
+          return (
+            <div style={{
+              marginTop: 12,
+              padding: "10px 12px",
+              borderRadius: "var(--radius-md)",
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border)",
+              fontSize: 12,
+            }}>
+              <div className="flex items-center justify-between gap-2">
+                <span style={{ fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Icon name="receipt" size={12} /> Latest rent #{latest.id}
+                  {latest.monthLabel && <span className="badge badge-accent">{latest.monthLabel}</span>}
+                </span>
+                <Link to="/dividends" className="text-xs" style={{ fontWeight: 600 }}>Full history →</Link>
+              </div>
+              <div style={{ marginTop: 6, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                <span>Your share: <strong style={{ color: "#16a34a" }}>{fmtUsdc(latest.myShare)}</strong></span>
+                <span className="text-muted">Pool: {fmtUsdc(latest.total)}</span>
+              </div>
+              {hasStatement ? (
+                <div className="text-xs text-muted" style={{ marginTop: 4 }}>
+                  {latest.grossRent != null && (
+                    <>Gross ${Number(latest.grossRent).toFixed(2)} − Maint. ${Number(latest.maintenanceCost || 0).toFixed(2)}{latest.note ? " · " : ""}</>
+                  )}
+                  {latest.note && <span>{latest.note}</span>}
+                </div>
+              ) : (
+                <div className="text-xs text-muted" style={{ marginTop: 4 }}>
+                  No itemized statement attached yet.
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Epoch countdown */}
         <div style={{ marginTop: 12 }}>
@@ -619,9 +676,9 @@ function SidebarTips() {
             <h3 style={{ fontSize: 14, fontWeight: 700 }}>How rent works</h3>
           </div>
           <ol style={{ paddingLeft: 18, color: "var(--fg-secondary)", fontSize: 13, lineHeight: 1.7 }}>
-            <li>Owners deposit USDC each rental epoch.</li>
-            <li>Your share is calculated by token balance at deposit time.</li>
-            <li>Claim anytime — gas settled in Mock USD via UGF.</li>
+            <li>Owners deposit net USDC rent each epoch.</li>
+            <li>Your share is locked to your balance at deposit time (snapshot-secured).</li>
+            <li>Claim anytime — via 1-Click Sandbox or your Base Sepolia wallet.</li>
           </ol>
         </div>
       </div>
@@ -632,16 +689,16 @@ function SidebarTips() {
             <span style={{ width: 28, height: 28, display: "inline-flex", alignItems: "center", justifyContent: "center", borderRadius: 8, background: "var(--gold-soft)", color: "var(--amber-400)" }}>
               <Icon name="shield" size={14} />
             </span>
-            <h3 style={{ fontSize: 14, fontWeight: 700 }}>Two-token model</h3>
+            <h3 style={{ fontSize: 14, fontWeight: 700 }}>Settlement model</h3>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 13 }}>
             <div className="flex items-center justify-between">
-              <span className="text-muted">Rent settlement</span>
+              <span className="text-muted">Rent currency</span>
               <span className="badge badge-gold">USDC</span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-muted">Gas settlement</span>
-              <span className="badge badge-accent">Mock USD</span>
+              <span className="text-muted">Network</span>
+              <span className="badge badge-accent">Base Sepolia L2</span>
             </div>
           </div>
         </div>

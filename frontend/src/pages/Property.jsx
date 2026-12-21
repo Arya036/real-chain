@@ -23,18 +23,19 @@ export default function Property() {
   const { id } = useParams();
   const navigate = useNavigate();
   const {
-    account, connect,
+    account, connect, isSandbox,
     getReadFactory, getReadPropertyContracts,
     getPropertyContracts,
     fmtUsdc, fmtProp, fmtAddr, fmtInr, refreshUsdcBalance,
   } = useWeb3();
-  const { ugfExecute, ugfApprove, isUGFEnabled, logTx } = useUGF();
+  const { ugfExecute, ugfApprove, logTx } = useUGF();
   const { toast } = useToast();
 
   const [prop, setProp] = useState(null);
   const [pricePerToken, setPricePerToken] = useState(0n);
   const [totalSupply, setTotalSupply] = useState(0n);
   const [ownerBalance, setOwnerBalance] = useState(0n);
+  const [ownerAllowance, setOwnerAllowance] = useState(0n);
   const [myBalance, setMyBalance] = useState(0n);
   const [listings, setListings] = useState([]);
   const [epochs, setEpochs] = useState([]);
@@ -62,15 +63,17 @@ export default function Property() {
         marketplace: p.marketplace,
       });
 
-      const [price, ownerBal, count, supply, epochCount] = await Promise.all([
+      const [price, ownerBal, ownerAllow, count, supply, epochCount] = await Promise.all([
         market.pricePerToken(),
         token.balanceOf(p.owner),
+        token.allowance(p.owner, p.marketplace).catch(() => 0n),
         market.getListingCount(),
         token.totalSupply(),
         rental.epochCount(),
       ]);
       setPricePerToken(price);
       setOwnerBalance(ownerBal);
+      setOwnerAllowance(ownerAllow);
       setTotalSupply(supply);
 
       // Default the buy input to 1 token once a non-zero listing price is
@@ -80,11 +83,22 @@ export default function Property() {
         setBuyAmount((prev) => (prev && prev.trim() !== "" ? prev : "1"));
       }
 
-      // Listings
+      // Listings — filter out phantom/unfillable listings (seller moved tokens or revoked allowance)
       const ls = [];
       for (let i = 0; i < Number(count); i++) {
         const [seller, amount, price_, active] = await market.getListing(i);
-        if (active) ls.push({ id: i, seller, amount, price: price_ });
+        if (!active) continue;
+        let fillable = true;
+        try {
+          fillable = await market.isListingFillable(i);
+        } catch {
+          const [sBal, sAllow] = await Promise.all([
+            token.balanceOf(seller).catch(() => 0n),
+            token.allowance(seller, p.marketplace).catch(() => 0n),
+          ]);
+          fillable = sBal >= amount && sAllow >= amount;
+        }
+        if (fillable) ls.push({ id: i, seller, amount, price: price_ });
       }
       setListings(ls);
 
@@ -122,8 +136,10 @@ export default function Property() {
     const cost = amount * pricePerToken;
     setBusy("primary");
     try {
-      toast.info("Step 1/2 — Approving USDC", { msg: "Confirm in MetaMask to allow USDC spending." });
-      await ugfApprove(CONTRACT_ADDRESSES.mockUsdc, prop.marketplace, cost);
+      if (!isSandbox) {
+        toast.info("Step 1/2 — Approving USDC", { msg: "Confirm in wallet to allow USDC spending." });
+        await ugfApprove(CONTRACT_ADDRESSES.mockUsdc, prop.marketplace, cost, { propertyId: Number(id) });
+      }
 
       // Owner needs to have approved marketplace for the supply transfer.
       const { token: tokenRo } = getReadPropertyContracts({
@@ -131,16 +147,18 @@ export default function Property() {
         rentalDistribution: prop.rentalDistribution,
         marketplace: prop.marketplace,
       });
-      const ownerAllowance = await tokenRo.allowance(prop.owner, prop.marketplace);
-      if (ownerAllowance < amount * BigInt(1e18)) {
+      const currentOwnerAllowance = await tokenRo.allowance(prop.owner, prop.marketplace);
+      if (currentOwnerAllowance < amount * BigInt(1e18)) {
         throw new Error("Owner has not approved primary supply. Ask the owner to approve marketplace first.");
       }
 
-      toast.info("Step 2/2 — Buying tokens", { msg: "Confirm in MetaMask to purchase." });
+      toast.info(isSandbox ? "Buying tokens (Sandbox)" : "Step 2/2 — Buying tokens", {
+        msg: isSandbox ? "Server Demo Investor wallet is executing on Base Sepolia…" : "Confirm in wallet to purchase.",
+      });
 
-      const receipt = await ugfExecute(prop.marketplace, MARKETPLACE_ABI, "buyFromOwner", [amount]);
+      const receipt = await ugfExecute(prop.marketplace, MARKETPLACE_ABI, "buyFromOwner", [amount], { propertyId: Number(id) });
       const txHash = receipt?.hash || receipt?.transactionHash || null;
-      const gasMethod = isUGFEnabled ? "ugf" : "eth";
+      const gasMethod = isSandbox ? "sandbox" : "eth";
 
       logTx({
         txHash, type: "buy",
@@ -180,15 +198,19 @@ export default function Property() {
     const cost = (listing.amount * listing.price) / BigInt(1e18);
     setBusy(`listing-${listing.id}`);
     try {
-      toast.info("Step 1/2 — Approving USDC", { msg: "Confirm in MetaMask to allow USDC spending." });
-      await ugfApprove(CONTRACT_ADDRESSES.mockUsdc, prop.marketplace, cost);
+      if (!isSandbox) {
+        toast.info("Step 1/2 — Approving USDC", { msg: "Confirm in wallet to allow USDC spending." });
+        await ugfApprove(CONTRACT_ADDRESSES.mockUsdc, prop.marketplace, cost, { propertyId: Number(id) });
+      }
 
-      toast.info("Step 2/2 — Buying listing", { msg: "Confirm in MetaMask to purchase." });
+      toast.info(isSandbox ? "Buying listing (Sandbox)" : "Step 2/2 — Buying listing", {
+        msg: isSandbox ? "Server wallet is executing on Base Sepolia…" : "Confirm in wallet to purchase.",
+      });
 
-      const receipt = await ugfExecute(prop.marketplace, MARKETPLACE_ABI, "buyFromListing", [listing.id]);
+      const receipt = await ugfExecute(prop.marketplace, MARKETPLACE_ABI, "buyFromListing", [listing.id], { propertyId: Number(id) });
       const txHash = receipt?.hash || receipt?.transactionHash || null;
 
-      const gasMethod = isUGFEnabled ? "ugf" : "eth";
+      const gasMethod = isSandbox ? "sandbox" : "eth";
 
       logTx({
         txHash, type: "buy",
@@ -222,13 +244,13 @@ export default function Property() {
     if (!account) { connect(); return; }
     setBusy(`listing-${listing.id}`);
     try {
-      const receipt = await ugfExecute(prop.marketplace, MARKETPLACE_ABI, "cancelListing", [listing.id]);
+      const receipt = await ugfExecute(prop.marketplace, MARKETPLACE_ABI, "cancelListing", [listing.id], { propertyId: Number(id) });
       const txHash = receipt?.hash || receipt?.transactionHash || null;
       logTx({
         txHash, type: "cancel",
         propertyId: Number(id),
         amount: 0,
-        gasMethod: isUGFEnabled ? "ugf" : "eth",
+        gasMethod: isSandbox ? "sandbox" : "eth",
       });
       toast.success("Listing cancelled");
       await loadReadOnly();
@@ -252,19 +274,23 @@ export default function Property() {
     const priceVal = BigInt(Math.floor(parseFloat(listPrice) * 1e6));
     setBusy("create-listing");
     try {
-      toast.info("Step 1/2 — Approving PROP", { msg: "Confirm in MetaMask to allow token transfer." });
-      await ugfApprove(prop.propertyToken, prop.marketplace, amount * BigInt(1e18));
+      if (!isSandbox) {
+        toast.info("Step 1/2 — Approving PROP", { msg: "Confirm in wallet to allow token transfer." });
+        await ugfApprove(prop.propertyToken, prop.marketplace, amount * BigInt(1e18), { propertyId: Number(id) });
+      }
 
-      toast.info("Step 2/2 — Creating listing", { msg: "Confirm in MetaMask to list tokens for sale." });
+      toast.info(isSandbox ? "Creating listing (Sandbox)" : "Step 2/2 — Creating listing", {
+        msg: isSandbox ? "Server wallet is executing on Base Sepolia…" : "Confirm in wallet to list tokens for sale.",
+      });
 
-      const receipt = await ugfExecute(prop.marketplace, MARKETPLACE_ABI, "createListing", [amount, priceVal]);
+      const receipt = await ugfExecute(prop.marketplace, MARKETPLACE_ABI, "createListing", [amount, priceVal], { propertyId: Number(id) });
       const txHash = receipt?.hash || receipt?.transactionHash || null;
       logTx({
         txHash, type: "listing",
         propertyId: Number(id),
         amount: parseFloat(listAmount) * parseFloat(listPrice),
         tokenAmount: Number(amount),
-        gasMethod: isUGFEnabled ? "ugf" : "eth",
+        gasMethod: isSandbox ? "sandbox" : "eth",
       });
 
       toast.success("Listing live", { msg: `${listAmount} PROP @ $${listPrice} each.` });
@@ -311,6 +337,8 @@ export default function Property() {
   // Whole-token cap available from the owner's primary stock. ownerBalance is
   // raw 18-decimal PROP; the input deals in whole tokens.
   const availableSupply = ownerBalance > 0n ? Math.floor(Number(ownerBalance) / 1e18) : 0;
+  const isOwnerViewer = Boolean(account && prop?.owner && account.toLowerCase() === prop.owner.toLowerCase());
+  const primaryNotApproved = availableSupply > 0 && ownerAllowance === 0n;
   const buyAmountNum = Number(buyAmount || 0);
   const exceedsSupply = buyAmountNum > availableSupply;
   const buyAmountInvalid = !buyAmount || buyAmountNum <= 0 || exceedsSupply;
@@ -454,13 +482,17 @@ export default function Property() {
                   className="btn btn-primary btn-lg btn-full"
                   style={{ marginTop: 18 }}
                   onClick={handleBuyFromOwner}
-                  disabled={busy === "primary" || !account || buyAmountInvalid}
+                  disabled={busy === "primary" || !account || buyAmountInvalid || isOwnerViewer || primaryNotApproved}
                 >
                   {!account
-                    ? <><Icon name="wallet" size={14} /> Connect wallet to buy</>
-                    : busy === "primary"
-                      ? <><span className="spinner" style={{ width: 14, height: 14, borderWidth: 1.5 }} /> Processing…</>
-                      : <><Icon name="bolt" size={14} /> Buy {buyAmount || "1"} PROP</>}
+                    ? <><Icon name="wallet" size={14} /> Connect wallet or try Sandbox to buy</>
+                    : isOwnerViewer
+                      ? <><Icon name="star" size={14} /> You own this property — manage it in Owner Dashboard</>
+                      : primaryNotApproved
+                        ? <><Icon name="alert" size={14} /> Primary sale awaiting owner approval</>
+                        : busy === "primary"
+                          ? <><span className="spinner" style={{ width: 14, height: 14, borderWidth: 1.5 }} /> Processing…</>
+                          : <><Icon name="bolt" size={14} /> Buy {buyAmount || "1"} PROP</>}
                 </button>
 
                 {/* Success receipt */}
@@ -489,7 +521,7 @@ export default function Property() {
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, fontSize: 13, color: "#065f46" }}>
                       <div><span style={{ opacity: 0.7 }}>Tokens:</span> <strong>{lastReceipt.tokens} PROP</strong></div>
                       <div><span style={{ opacity: 0.7 }}>Cost:</span> <strong>${lastReceipt.cost.toFixed(2)} USDC</strong></div>
-                      <div><span style={{ opacity: 0.7 }}>Gas:</span> <strong>{lastReceipt.gasMethod === "ugf" ? "Mock USD (UGF)" : "ETH"}</strong></div>
+                      <div><span style={{ opacity: 0.7 }}>Execution:</span> <strong>{lastReceipt.gasMethod === "sandbox" ? "Sandbox Testnet Signer" : "Base Sepolia L2 (ETH)"}</strong></div>
                       <div><span style={{ opacity: 0.7 }}>Property:</span> <strong>{lastReceipt.propertyName}</strong></div>
                     </div>
                     {lastReceipt.txHash && (

@@ -6,7 +6,7 @@ const TOKEN_KEY = "realchain-auth-token";
 
 function dashboardForRole(role) {
   if (role === "owner") return "/admin";
-  if (role === "tenant") return "/investor";
+  if (role === "tenant" || role === "investor") return "/investor";
   return "/marketplace";
 }
 

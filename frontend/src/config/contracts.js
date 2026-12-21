@@ -40,8 +40,8 @@ const LOCAL_ADDRESSES = {
 };
 
 const BASE_SEPOLIA_ADDRESSES = {
-  mockUsdc: "0xc90610277191F7Dbe7Ddf18319Bd28D3aAAe9a38",
-  propertyFactory: "0xa8bb0D4923C1aBB9294cBc115c6FF81B2DaC0168",
+  mockUsdc: "0xB662899df58B6422d2001a7F6e3964541298B4cC",
+  propertyFactory: "0x07E57389099040B7d86126BA4ef7a859AD0710B7",
 };
 
 const DEFAULT_ADDRESSES = NETWORK_MODE === "local" ? LOCAL_ADDRESSES : BASE_SEPOLIA_ADDRESSES;
@@ -83,6 +83,7 @@ export const PROPERTY_TOKEN_ABI = [
   "function propertyValueInr() view returns (uint256)",
   "function delegates(address) view returns (address)",
   "function getPastVotes(address,uint256) view returns (uint256)",
+  "function getPastTotalSupply(uint256) view returns (uint256)",
 ];
 
 // ─── RentalDistribution ABI ──────────────────────────────────────────────────
@@ -95,6 +96,7 @@ export const RENTAL_DISTRIBUTION_ABI = [
   "function getEpoch(uint256) view returns (uint256 totalAmount,uint256 snapshotTime,uint256 timestamp)",
   "function claimed(uint256,address) view returns (bool)",
   "event RentalDeposited(uint256 indexed epochIndex,uint256 amount,uint256 timestamp)",
+  "event DividendClaimed(address indexed user,uint256 indexed epochIndex,uint256 amount)",
   "event AllDividendsClaimed(address indexed user,uint256 totalAmount,uint256 epochCount)",
 ];
 
@@ -106,6 +108,7 @@ export const MARKETPLACE_ABI = [
   "function cancelListing(uint256) external",
   "function getListingCount() view returns (uint256)",
   "function getListing(uint256) view returns (address seller,uint256 amount,uint256 price,bool active)",
+  "function isListingFillable(uint256) view returns (bool)",
   "function pricePerToken() view returns (uint256)",
   "function setPricePerToken(uint256) external",
   "event ListingCreated(uint256 indexed listingId,address indexed seller,uint256 amount,uint256 pricePerToken)",

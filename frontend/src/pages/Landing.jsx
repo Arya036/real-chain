@@ -34,7 +34,7 @@ const NETWORK_LABEL = {
 };
 
 export default function Landing() {
-  const { account, connect, connecting, roleHint, nodeOnline, chainId, isCorrectNetwork, getReadFactory } = useWeb3();
+  const { account, connect, connecting, roleHint, nodeOnline, chainId, isCorrectNetwork, getReadFactory, enterSandbox, sandboxAvailable } = useWeb3();
   const { user: authUser, dashboardForRole } = useAuth();
   // Tier 3 / 6.1 — embedded wallet onboarding. `enabled` is false (and the
   // button hidden) unless VITE_PRIVY_APP_ID is set in .env.
@@ -93,16 +93,6 @@ export default function Landing() {
     return () => { alive = false; };
   }, [getReadFactory]);
 
-  // ── Persist the connected wallet to the backend ────────────────────────────
-  useEffect(() => {
-    if (!account) return;
-    fetch(`${BACKEND_URL}/api/users/connect`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ wallet: account, role: (roleHint || "unknown").toLowerCase() }),
-    }).catch(() => { /* backend may be offline */ });
-  }, [account, roleHint]);
-
   const networkName = NETWORK_LABEL[NETWORK_CHAIN_ID] || `Chain ${NETWORK_CHAIN_ID}`;
   const networkOk = nodeOnline === true && (account ? isCorrectNetwork : true);
 
@@ -121,9 +111,9 @@ export default function Landing() {
       source: "/api/transactions/stats",
     },
     {
-      label: "Gasless via UGF",
-      value: stats?.ugfTransactions == null ? "—" : String(stats.ugfTransactions),
-      icon: "bolt",
+      label: "Distinct wallets",
+      value: stats?.distinctWallets == null ? "—" : String(stats.distinctWallets),
+      icon: "users",
       source: "/api/transactions/stats",
     },
     {
@@ -147,6 +137,8 @@ export default function Landing() {
         dashboardForRole={dashboardForRole}
         networkName={networkName}
         privy={privy}
+        enterSandbox={enterSandbox}
+        sandboxAvailable={sandboxAvailable}
       />
 
       {/* ── Trust / status strip — every value is dynamic ────────────────── */}
@@ -186,7 +178,7 @@ export default function Landing() {
         ))}
       </div>
 
-      {/* ── Spotlight: zero-ETH claim, in plain English ──────────────────── */}
+      {/* ── Spotlight: Snapshot-secured rent, in plain English ───────────── */}
       <SpotlightSection />
 
       {/* ── Smart Agent showcase ─────────────────────────────────────────── */}
@@ -198,17 +190,17 @@ export default function Landing() {
           <h2 className="lp-section-title">Services</h2>
           <p className="lp-section-sub">
             Everything a property owner or fractional investor needs — minted,
-            traded, and settled on-chain with gas paid in Mock USD.
+            traded, and settled on Base Sepolia L2 with itemized rent statements.
           </p>
         </div>
 
         <div className="lp-service-grid">
           <ServiceCard tone="grey"  titleA="Fractional"  titleB="ownership"        href="/marketplace" illustration={<IlluTokens />} />
           <ServiceCard tone="green" titleA="USDC rent"   titleB="distributions"    href="/dividends"   illustration={<IlluRent />} />
-          <ServiceCard tone="dark"  titleA="Zero-ETH"    titleB="gasless claims"   href="/dividends"   illustration={<IlluUgf />} />
-          <ServiceCard tone="grey"  titleA="Secondary"   titleB="marketplace"      href="/portfolio"   illustration={<IlluMarket />} />
+          <ServiceCard tone="dark"  titleA="1-Click"     titleB="sandbox mode"     href="/demo"        illustration={<IlluUgf />} />
+          <ServiceCard tone="grey"  titleA="Secondary"   titleB="marketplace"      href="/investor"    illustration={<IlluMarket />} />
           <ServiceCard tone="green" titleA="Owner"       titleB="control room"     href="/owner"       illustration={<IlluOwner />} />
-          <ServiceCard tone="dark"  titleA="Activity"    titleB="and analytics"    href="/portfolio"   illustration={<IlluAnalytics />} />
+          <ServiceCard tone="dark"  titleA="Activity"    titleB="and analytics"    href="/analytics"   illustration={<IlluAnalytics />} />
         </div>
       </section>
 
@@ -223,21 +215,22 @@ export default function Landing() {
         <div className="lp-cta">
           <div className="lp-cta-text">
             <h3 className="lp-cta-title">
-              Let's open your zero-ETH portfolio
+              Explore live fractional real estate in 1 click
             </h3>
             <p className="lp-cta-sub">
-              Connect MetaMask, switch to {networkName}, and claim your first
-              rent in under a minute. No native gas required.
+              Jump into Sandbox Mode as Demo Owner or Demo Investor on {networkName},
+              or connect your own MetaMask wallet directly.
             </p>
             <div className="flex gap-3 flex-wrap" style={{ marginTop: "var(--space-6)" }}>
+              {sandboxAvailable && (
+                <button className="btn btn-gold btn-lg" onClick={() => enterSandbox("investor")}>
+                  <Icon name="bolt" size={15} /> Try 1-Click Sandbox
+                </button>
+              )}
               <button className="btn btn-primary btn-lg" onClick={connect} disabled={connecting || !!account}>
                 {account ? "Wallet connected" : connecting ? "Connecting…" : "Connect wallet"}
               </button>
-              {authUser || account ? (
-                <Link to="/marketplace" className="btn btn-secondary btn-lg">Browse properties</Link>
-              ) : (
-                <Link to="/login" className="btn btn-secondary btn-lg">Log in</Link>
-              )}
+              <Link to="/marketplace" className="btn btn-secondary btn-lg">Browse properties</Link>
             </div>
           </div>
           <div className="lp-cta-illu" aria-hidden="true">
@@ -265,8 +258,8 @@ export default function Landing() {
               <div className="stat-value">{stats.totalTransactions ?? 0}</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label"><Icon name="bolt" size={12} /> Gasless via UGF</div>
-              <div className="stat-value">{stats.ugfTransactions ?? 0}</div>
+              <div className="stat-label"><Icon name="users" size={12} /> Distinct wallets</div>
+              <div className="stat-value">{stats.distinctWallets ?? 0}</div>
             </div>
             <div className="stat-card">
               <div className="stat-label"><Icon name="coins" size={12} /> Rent claimed</div>
@@ -316,8 +309,8 @@ export default function Landing() {
                       <td className="font-mono text-sm">{t.from ? `${t.from.slice(0, 6)}…${t.from.slice(-4)}` : "—"}</td>
                       <td className="font-bold">${Number(t.amount || 0).toFixed(2)}</td>
                       <td>
-                        <span className={`badge ${t.gasMethod === "ugf" ? "badge-accent" : "badge-muted"}`}>
-                          {t.gasMethod === "ugf" ? "gasless" : "ETH"}
+                        <span className={`badge ${t.gasMethod === "sandbox" ? "badge-accent" : "badge-muted"}`}>
+                          {t.gasMethod === "sandbox" ? "Sandbox" : t.gasMethod === "ugf" ? "Legacy UGF" : "L2 ETH"}
                         </span>
                       </td>
                       <td className="text-muted text-sm">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</td>
@@ -341,8 +334,8 @@ export default function Landing() {
         <div className="lp-section-head">
           <h2 className="lp-section-title">How it works</h2>
           <p className="lp-section-sub">
-            Four steps from "connect wallet" to "rent in your account" — every
-            on-chain action is wrapped by the Universal Gas Framework.
+            Four steps from "enter sandbox or connect wallet" to "verified rent
+            in your account" — secured by historical snapshots on Base Sepolia L2.
           </p>
         </div>
 
@@ -398,7 +391,7 @@ export default function Landing() {
         </div>
 
         <div className="lp-footer-bottom">
-          <span>© {new Date().getFullYear()} RealChain — UGF Hackathon submission.</span>
+          <span>© {new Date().getFullYear()} RealChain — Fractional Real Estate Settlement Platform.</span>
         </div>
       </footer>
     </div>
@@ -420,11 +413,11 @@ const HERO_TITLE_PARTS = [
   { text: "Tokenized" },
   { text: "real" },
   { text: "estate," },
-  { text: "zero-ETH", chip: true },
-  { text: "claim" },
+  { text: "fractional", chip: true },
+  { text: "yield" },
 ];
 
-function HeroSection({ account, authUser, connect, connecting, dashboardForRole, networkName, privy }) {
+function HeroSection({ account, authUser, connect, connecting, dashboardForRole, networkName, privy, enterSandbox, sandboxAvailable }) {
   const reduce = useReducedMotion();
   const stageRef = useRef(null);
   const videoRef = useRef(null);
@@ -517,9 +510,9 @@ function HeroSection({ account, authUser, connect, connecting, dashboardForRole,
         <div className="lp-hero-text lp-hero-text--living">
           <span className="lp-hero-eyebrow lp-hero-eyebrow--zero" data-pulse>
             <span className="lp-hero-eyebrow-dot" />
-            zero-ETH claim
-            <span className="lp-hero-eyebrow-sep">·</span>
             {networkName}
+            <span className="lp-hero-eyebrow-sep">·</span>
+            Snapshot-secured
           </span>
           <h1 className="lp-hero-title lp-hero-title--staggered">
             {HERO_TITLE_PARTS.map((part, i) => (
@@ -541,9 +534,8 @@ function HeroSection({ account, authUser, connect, connecting, dashboardForRole,
             animate={{ opacity: 1, y: 0 }}
             transition={{ delay: 0.7, duration: 0.55, ease: [0.2, 0.8, 0.2, 1] }}
           >
-            Buy fractional ownership of real properties, earn USDC rent every
-            epoch, and trade anytime. Gas is paid in Mock USD via the Universal
-            Gas Framework — your wallet never needs ETH.
+            Buy fractional ownership of real properties, earn snapshot-secured USDC
+            rent with itemized monthly statements, and trade anytime on Base Sepolia L2.
           </motion.p>
           <motion.div
             className="flex gap-3 flex-wrap lp-hero-cta-row"
@@ -551,6 +543,15 @@ function HeroSection({ account, authUser, connect, connecting, dashboardForRole,
             animate={{ opacity: 1, y: 0 }}
             transition={{ delay: 0.85, duration: 0.55, ease: [0.2, 0.8, 0.2, 1] }}
           >
+            {sandboxAvailable && !account && (
+              <button
+                type="button"
+                className="btn btn-gold btn-xl"
+                onClick={() => enterSandbox("investor")}
+              >
+                <Icon name="bolt" size={16} /> Try 1-Click Sandbox
+              </button>
+            )}
             {authUser ? (
               <Link to={dashboardForRole(authUser.role)} className="btn btn-primary btn-xl lp-cta-connect">
                 Open dashboard <Icon name="arrowRight" size={16} />
@@ -642,8 +643,8 @@ const STEPS = [
     body: "When the property owner deposits rent, our RentalDistribution contract snapshots balances and lets every token holder claim a pro-rata USDC share at any time.",
   },
   {
-    title: "Pay gas in Mock USD via UGF",
-    body: "Every state-changing call routes through the Universal Gas Framework. Your wallet pays gas in TYI_MOCK_USD instead of native ETH — onboarding works even with a fresh wallet.",
+    title: "Explore via 1-Click Sandbox or MetaMask",
+    body: "Use our pre-funded Demo Owner and Demo Investor personas with zero extension needed, or connect your own MetaMask / Privy wallet on Base Sepolia L2.",
   },
 ];
 
@@ -952,7 +953,7 @@ const TECH_GROUPS = [
       { name: "MongoDB + Mongoose",  why: "Document model fits transaction logs, holdings, and user profiles without schema migrations.", icon: <TechMongo /> },
       { name: "pino-http",         why: "Structured JSON logs that ship straight to any aggregator; pino-pretty for dev legibility.",  icon: <TechExpress /> },
       { name: "express-rate-limit", why: "Per-IP rate caps on every /api/* path with a stricter bucket on writes — production-safe defaults.", icon: <TechShield /> },
-      { name: "On-chain indexer",  why: "Polls PropertyFactory + per-property events every 12s; replaces unverified client-posted analytics.", icon: <TechIndexer /> },
+      { name: "On-chain indexer",  why: "Polls PropertyFactory + per-property events every 20s in 10-block chunks with 429 retry/backoff.", icon: <TechIndexer /> },
       { name: "SIWE-style auth",   why: "Single-use nonce + ethers.verifyMessage so write routes can require a real wallet signature.",   icon: <TechAuth /> },
     ],
   },
@@ -960,8 +961,8 @@ const TECH_GROUPS = [
     title: "Web3 & infrastructure",
     tone: "green",
     items: [
-      { name: "Universal Gas Framework", why: "Lets investors pay gas in TYI_MOCK_USD instead of native ETH — the demo's centerpiece.", icon: <TechUgf /> },
-      { name: "Base Sepolia",      why: "OP-stack L2 with cheap, fast finality and a generous testnet faucet for hackathon demos.",  icon: <TechBase /> },
+      { name: "1-Click Sandbox Signer", why: "Server-side testnet persona signer so reviewers can test real on-chain flows with zero MetaMask.", icon: <TechUgf /> },
+      { name: "Base Sepolia",      why: "OP-stack L2 with fast ~2s blocks and negligible transaction fees for live demos.",  icon: <TechBase /> },
       { name: "MetaMask",          why: "Default user wallet across browsers; ethers' BrowserProvider makes integration trivial.",   icon: <TechMetaMask /> },
       { name: "USDC (mock)",       why: "Six-decimal stablecoin pattern matches production accounting without real custody risk.",   icon: <TechUsdc /> },
     ],
@@ -1282,14 +1283,14 @@ const WORKFLOW_STEPS = [
   {
     label: "Action",
     title: "Click claim or buy",
-    desc: "UI calls UGFContext.ugfExecute, which encodes the call and passes it to the UGF SDK or signer.sendTransaction fallback.",
+    desc: "UI routes through our unified transaction helper — server Sandbox Signer in Sandbox Mode, or direct wallet signer in MetaMask/Privy Mode.",
     icon: "bolt",
   },
   {
-    label: "UGF",
-    title: "Pay gas in Mock USD",
-    desc: "UGF quotes the route, settles gas in TYI_MOCK_USD, and submits the sponsored transaction. Investor's ETH balance never moves.",
-    icon: "drop",
+    label: "Snapshot",
+    title: "Verify historical balance",
+    desc: "RentalDistribution checks ERC20Votes.getPastVotes(user, block.timestamp - 1) so post-deposit buyers can never claim unearned rent.",
+    icon: "shield",
   },
   {
     label: "Settlement",
@@ -1644,10 +1645,10 @@ function TechUsdc() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const SPOTLIGHT_BULLETS = [
-  "No ETH purchase required to start — the wallet stays at zero.",
-  "Gas settles in TYI_MOCK_USD via the Universal Gas Framework.",
-  "Claim, buy, deposit, and trade — every flow is gasless.",
-  "Works on a brand-new MetaMask install with no on-ramp.",
+  "ERC20Votes checkpoints at block.timestamp - 1 block post-deposit theft.",
+  "O(1) V2 accumulator cuts 48-epoch claim gas by 11.5× (1.58M → 137K gas).",
+  "Itemized Proof-of-Yield slips show Gross − Maintenance = Net USDC.",
+  "1-Click Sandbox Mode lets anyone test live Base Sepolia flows instantly.",
 ];
 
 function SpotlightSection() {
@@ -1656,12 +1657,12 @@ function SpotlightSection() {
       <Reveal>
         <div className="lp-spotlight">
           <div className="lp-spotlight-text">
-            <h2 className="lp-spotlight-title">Zero-ETH claim, in plain English</h2>
+            <h2 className="lp-spotlight-title">Snapshot-secured rent, in plain English</h2>
             <p className="lp-spotlight-para">
-              Claim your rent without ever buying or holding native ETH. The
-              dApp routes every state-changing call through UGF, which prices
-              the transaction in Mock USD and submits it on your behalf. Your
-              ETH balance is irrelevant.
+              Traditional co-ownership breaks down over spreadsheet rent splits and
+              timing disputes. RealChain locks monthly net USDC inside a smart
+              contract vault and pays exactly who held shares before deposit —
+              verified on-chain and indexed into MongoDB for fast analytics.
             </p>
             <ul className="lp-spotlight-list">
               {SPOTLIGHT_BULLETS.map((b, i) => (
@@ -1697,7 +1698,7 @@ function SpotlightIllu() {
       <rect x="40" y="142" width="200" height="14" fill="#B9FF66" opacity="0.3" rx="4" />
       <rect x="40" y="180" width="240" height="40" fill="#B9FF66" stroke="#191A23" strokeWidth="2" rx="10" />
       <text x="160" y="206" textAnchor="middle" fontFamily="Space Grotesk" fontWeight="700" fontSize="16" fill="#191A23">
-        Gas in Mock USD
+        Snapshot Secured
       </text>
       <circle cx="280" cy="60" r="14" fill="#B9FF66" stroke="#191A23" strokeWidth="2" />
       <text x="280" y="65" textAnchor="middle" fontFamily="Space Grotesk" fontWeight="700" fontSize="14" fill="#191A23">$</text>
@@ -1721,7 +1722,7 @@ const COMPARE_ROWS = [
   { feature: "Instant secondary trading",       rc: "yes", reit: "soft", direct: "no",   crowd: "no"  },
   { feature: "On-chain transparency",           rc: "yes", reit: "no",   direct: "no",   crowd: "no"  },
   { feature: "USDC dividends",                  rc: "yes", reit: "no",   direct: "no",   crowd: "no"  },
-  { feature: "Gas paid in Mock USD (zero-ETH)", rc: "yes", reit: "n/a",  direct: "n/a",  crowd: "n/a" },
+  { feature: "Snapshot exploit protection",     rc: "yes", reit: "n/a",  direct: "n/a",  crowd: "n/a" },
   { feature: "No broker required",              rc: "yes", reit: "no",   direct: "no",   crowd: "yes" },
   { feature: "Low minimum cheque",              rc: "yes", reit: "yes",  direct: "no",   crowd: "yes" },
   { feature: "Auditable claim history",         rc: "yes", reit: "soft", direct: "no",   crowd: "soft" },

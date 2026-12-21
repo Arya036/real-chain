@@ -59,7 +59,7 @@ const RENTAL_ABI = [
 const TARGET_PROP_AMOUNT = 30n;                    // whole tokens demo investor will hold
 const SEED_USDC_TO_INVESTOR = 1_000n * 1_000_000n; // 1,000 USDC (6 decimals)
 const RENT_DEPOSIT_USDC     = 1_000n * 1_000_000n; // 1,000 USDC of rent
-const ETH_PREFUND_INVESTOR  = ethers.parseEther("0.0008"); // ~enough for approve + buy on Base Sepolia
+const ETH_PREFUND_INVESTOR  = ethers.parseEther("0.0002"); // ~enough for dozens of txs on Base Sepolia L2
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 function fmtUsdc(raw) {
@@ -280,6 +280,10 @@ async function printSummary({ investor, investorWallet, usdcInvestor, tokenInves
 }
 
 async function maybeSweep({ investor, investorWallet, dustAddr }) {
+  if (process.env.SWEEP_INVESTOR_ETH !== "true") {
+    console.log(`✓ Retaining demo investor ETH for Sandbox/direct Base Sepolia transactions (set SWEEP_INVESTOR_ETH=true to sweep).\n`);
+    return;
+  }
   if (!dustAddr) {
     console.log(`ℹ BASE_SEPOLIA_GAS_DUST_ADDRESS not set — manual ETH sweep needed before demo.\n`);
     return;

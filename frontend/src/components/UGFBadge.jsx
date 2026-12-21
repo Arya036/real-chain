@@ -1,26 +1,27 @@
 import React from "react";
 import Icon from "./Icon";
-import { useUGF } from "../context/UGFContext";
+import { useWeb3 } from "../context/Web3Context";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// UGFBadge — single source of truth for the "Gas paid in Mock USD" pill.
-// Flips to "Gas paid in ETH" warning state when the UGF toggle is OFF.
+// Network/Execution badge (replaces legacy UGF mock-USD badge).
+// Honestly communicates whether actions sign via Sandbox Testnet Signer or
+// the user's own MetaMask/Privy wallet on Base Sepolia L2.
 // ─────────────────────────────────────────────────────────────────────────────
 
-export default function UGFBadge({ size = "sm", className = "" }) {
-  const { isUGFEnabled } = useUGF();
-  if (isUGFEnabled) {
+export default function UGFBadge({ className = "" }) {
+  const { isSandbox } = useWeb3();
+  if (isSandbox) {
     return (
       <span className={`ugf-badge ${className}`} role="status">
-        <span className="gem"><Icon name="drop" size={11} /></span>
-        Gas paid in Mock USD — no ETH needed
+        <span className="gem"><Icon name="bolt" size={11} /></span>
+        Sandbox Testnet Signer · No MetaMask needed
       </span>
     );
   }
   return (
-    <span className={`eth-badge ${className}`} role="alert">
-      <Icon name="alert" size={14} />
-      Gas paid in ETH (UGF off)
+    <span className={`eth-badge ${className}`} role="status">
+      <Icon name="shield" size={12} />
+      Base Sepolia L2 · Direct wallet signature
     </span>
   );
 }

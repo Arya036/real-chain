@@ -5,19 +5,16 @@ import { useToast } from "./Toast";
 import { BACKEND_URL } from "../config/contracts";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FaucetPanel — three-tile helper for cold-start judges.
-//   1. Get Mock USD for gas (UGF faucet — external link)
-//   2. Mint 100 USDC (backend faucet, rate-limited)
-//   3. Drop me into demo investor wallet (mnemonic copy, dev-only)
+// FaucetPanel — onboarding helpers for recruiters & developers.
+//   1. 1-Click Sandbox Mode (no MetaMask or test ETH needed)
+//   2. Mint 100 MockUSDC (backend faucet, 1h cooldown per wallet)
+//   3. Base Sepolia test ETH faucet (for direct MetaMask users)
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function FaucetPanel({ onClose }) {
-  const { account, connect, refreshUsdcBalance } = useWeb3();
+  const { account, connect, refreshUsdcBalance, enterSandbox, sandboxAvailable } = useWeb3();
   const { toast } = useToast();
   const [loadingMint, setLoadingMint] = useState(false);
-
-  const isDevMode = (import.meta.env.MODE === "development") ||
-    (typeof window !== "undefined" && window.location.search.includes("demo=1"));
 
   async function handleMintUsdc() {
     if (!account) { connect(); return; }
@@ -42,15 +39,15 @@ export default function FaucetPanel({ onClose }) {
   }
 
   return (
-    <div className="faucet-card" role="region" aria-label="Test fund helpers">
+    <div className="faucet-card" role="region" aria-label="Sandbox and test fund helpers">
       <div className="flex items-center justify-between" style={{ marginBottom: 8 }}>
         <div>
           <h2 style={{ fontSize: 18, fontWeight: 700, letterSpacing: "-0.01em" }}>
             <Icon name="faucet" size={18} style={{ verticalAlign: "-3px", marginRight: 8 }} />
-            Need test funds?
+            Quick-start sandbox & test funds
           </h2>
           <p className="text-sm text-muted" style={{ marginTop: 4 }}>
-            Three ways to get demo-ready in under a minute.
+            No MetaMask? Try 1-Click Sandbox Mode. Using your own wallet? Grab test USDC &amp; Base Sepolia ETH below.
           </p>
         </div>
         {onClose && (
@@ -63,31 +60,37 @@ export default function FaucetPanel({ onClose }) {
       <div className="faucet-grid">
         <div className="faucet-tile">
           <div className="faucet-tile-head">
-            <Icon name="drop" size={16} className="text-accent" />
-            Mock USD for gas
+            <Icon name="bolt" size={16} className="text-accent" />
+            1-Click Sandbox Mode
           </div>
           <div className="faucet-tile-meta">
-            UGF settles your transaction fees in TYI_MOCK_USD. Grab some from the
-            UGF faucet — opens in a new tab.
+            Switch between pre-funded Demo Owner &amp; Demo Investor wallets backed by real Base Sepolia transactions — zero extension needed.
           </div>
-          <a
-            href="https://universalgasframework.com/faucets"
-            target="_blank"
-            rel="noreferrer"
-            className="btn btn-secondary btn-sm"
-          >
-            Open UGF faucet <Icon name="external" size={13} />
-          </a>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button
+              className="btn btn-primary btn-sm"
+              disabled={!sandboxAvailable}
+              onClick={() => enterSandbox("investor")}
+            >
+              Demo Investor
+            </button>
+            <button
+              className="btn btn-secondary btn-sm"
+              disabled={!sandboxAvailable}
+              onClick={() => enterSandbox("owner")}
+            >
+              Demo Owner
+            </button>
+          </div>
         </div>
 
         <div className="faucet-tile">
           <div className="faucet-tile-head">
             <Icon name="dollar" size={16} className="text-success" />
-            100 USDC for rent
+            100 Mock USDC
           </div>
           <div className="faucet-tile-meta">
-            Mints 100 mock USDC straight to your connected wallet. Rate-limited to one
-            request per wallet per hour.
+            Mints 100 Base Sepolia MockUSDC straight to the active wallet. Rate-limited to one request per wallet per hour.
           </div>
           <button
             className="btn btn-success btn-sm"
@@ -100,29 +103,20 @@ export default function FaucetPanel({ onClose }) {
 
         <div className="faucet-tile">
           <div className="faucet-tile-head">
-            <Icon name="user" size={16} className="text-gold" />
-            Demo investor wallet
+            <Icon name="drop" size={16} className="text-gold" />
+            Base Sepolia test ETH
           </div>
           <div className="faucet-tile-meta">
-            {isDevMode
-              ? "Reveals the seeded demo investor mnemonic so you can import into MetaMask."
-              : "Available only in development or with ?demo=1 — keeps prod safe."}
+            Using your own MetaMask wallet? Grab a tiny amount of free Base Sepolia ETH for L2 transaction fees.
           </div>
-          <button
+          <a
+            href="https://www.alchemy.com/faucets/base-sepolia"
+            target="_blank"
+            rel="noreferrer"
             className="btn btn-secondary btn-sm"
-            disabled={!isDevMode}
-            onClick={() => {
-              const mnemonic = import.meta.env.VITE_DEMO_MNEMONIC;
-              if (mnemonic && navigator.clipboard) {
-                navigator.clipboard.writeText(mnemonic);
-                toast.success("Mnemonic copied", { msg: "Import into MetaMask to use the demo investor wallet." });
-              } else {
-                toast.info("No mnemonic configured", { msg: "Set VITE_DEMO_MNEMONIC in frontend/.env to enable." });
-              }
-            }}
           >
-            Copy mnemonic <Icon name="copy" size={13} />
-          </button>
+            Open ETH faucet <Icon name="external" size={13} />
+          </a>
         </div>
       </div>
     </div>

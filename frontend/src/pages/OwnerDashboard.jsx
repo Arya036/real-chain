@@ -39,6 +39,7 @@ export default function OwnerDashboard() {
     chainId,
     isCorrectNetwork,
     nodeOnline,
+    isSandbox,
     switchToExpectedNetwork,
     getReadFactory,
     getReadPropertyContracts,
@@ -155,29 +156,33 @@ export default function OwnerDashboard() {
         let totalDeposited = 0n;
         let epochs = [];
 
-        // Try loading epochs from the backend API (fast — single HTTP call)
-        try {
-          const apiRes = await fetch(`${BACKEND_URL}/api/properties/${i}/epochs?limit=50`);
-          if (apiRes.ok) {
-            const apiEpochs = await apiRes.json();
-            if (apiEpochs.length > 0) {
-              epochs = apiEpochs.map((e) => ({
-                id: e.id,
-                total: BigInt(e.total),
-                ts: e.ts,
-              }));
-              totalDeposited = epochs.reduce((s, e) => s + e.total, 0n);
-            }
-          }
-        } catch { /* API unavailable — fall through to chain */ }
+        // Fetch off-chain itemized statements and merge with ALL on-chain epochs
+        // so adding a statement for one epoch never hides older epochs.
+        const apiEpochs = await fetch(`${BACKEND_URL}/api/properties/${i}/epochs?limit=100`)
+          .then((r) => (r.ok ? r.json() : []))
+          .catch(() => []);
+        const metaById = new Map(
+          (Array.isArray(apiEpochs) ? apiEpochs : []).map((e) => [Number(e.id), e])
+        );
 
-        // Fallback: read directly from chain if API returned nothing
-        if (epochs.length === 0 && epochCount > 0) {
+        if (epochCount > 0) {
           for (let j = 0; j < epochCount; j++) {
             const [total, , ts] = await rental.getEpoch(j);
+            const meta = metaById.get(j) || {};
             totalDeposited += total;
-            epochs.push({ id: j, total, ts: Number(ts) });
+            epochs.push({
+              id: j,
+              total,
+              ts: Number(ts),
+              monthLabel: meta.monthLabel || null,
+              grossRent: meta.grossRent ?? null,
+              maintenanceCost: meta.maintenanceCost ?? 0,
+              managementFee: meta.managementFee ?? 0,
+              note: meta.note || null,
+              txHash: meta.txHash || null,
+            });
           }
+          epochs.sort((a, b) => b.id - a.id); // newest first
         }
 
         // Cadence calc — same logic as the Claim Rent screen.
@@ -194,12 +199,13 @@ export default function OwnerDashboard() {
           cadenceDays = Math.max(1, Math.round(median / 86_400));
         }
 
-        const [ownerSupply, totalSupply] = await Promise.all([
+        const [ownerSupply, totalSupply, ownerAllowance] = await Promise.all([
           token.balanceOf(p.owner),
           token.totalSupply(),
+          token.allowance(p.owner, p.marketplace).catch(() => 0n),
         ]);
         list.push({
-          id: i, property: p, totalDeposited, ownerSupply, totalSupply,
+          id: i, property: p, totalDeposited, ownerSupply, totalSupply, ownerAllowance,
           epochs, cadenceDays, lastDepositAt,
           holderShares: null, // filled async by fetchHolderConcentration
           lastTxHash: null,
@@ -256,18 +262,27 @@ export default function OwnerDashboard() {
       // Tolerate both new envelope { count, holders } and legacy bare array.
       const list = Array.isArray(data?.holders) ? data.holders : Array.isArray(data) ? data : [];
       // Server may already return sharePct; fall back to local computation.
-      const haveServerShare = list.length > 0 && typeof list[0]?.sharePct === "number";
+      if (list.length === 0) {
+        setProps((prev) => prev.map((p) => p.id === id ? { ...p, holderShares: [] } : p));
+        return;
+      }
+      const haveServerShare = typeof list[0]?.sharePct === "number";
       let top5;
       if (haveServerShare) {
         top5 = list.slice(0, 5).map((h) => Number(h.sharePct));
       } else {
         const sorted = list.slice().sort((a, b) => Number(b.balance) - Number(a.balance));
         const total = sorted.reduce((s, h) => s + Number(h.balance), 0);
-        if (total === 0) return;
+        if (total === 0) {
+          setProps((prev) => prev.map((p) => p.id === id ? { ...p, holderShares: [] } : p));
+          return;
+        }
         top5 = sorted.slice(0, 5).map((h) => Math.round((Number(h.balance) / total) * 1000) / 10);
       }
       setProps((prev) => prev.map((p) => p.id === id ? { ...p, holderShares: top5 } : p));
-    } catch { /* leave as null — strip renders "—" */ }
+    } catch {
+      setProps((prev) => prev.map((p) => p.id === id ? { ...p, holderShares: [] } : p));
+    }
   }
 
   const totalRent = useMemo(() => props.reduce((s, x) => s + x.totalDeposited, 0n), [props]);
@@ -385,9 +400,9 @@ export default function OwnerDashboard() {
       const previousCount = Number(await getReadFactory().getPropertiesCount());
 
       toast.info("Creating property", {
-        msg: isUGFEnabled && NETWORK_CHAIN_ID === 84532
-          ? "Confirm the gasless UGF flow."
-          : "Confirm in MetaMask.",
+        msg: isSandbox
+          ? "Server Demo Owner wallet is deploying contracts on Base Sepolia…"
+          : "Confirm in your wallet.",
       });
       await ugfExecute(
         CONTRACT_ADDRESSES.propertyFactory,
@@ -396,21 +411,20 @@ export default function OwnerDashboard() {
         [name.trim(), location.trim(), inrPaisa, usdc6]
       );
 
-      // Auto-approve: the new Marketplace must be allowed to transfer the
-      // owner's PROP tokens so buyFromOwner works immediately.
-      try {
-        const newest = await readNewestOwnedProperty(previousCount);
-        if (newest) {
-          if (newest.owner.toLowerCase() === account.toLowerCase()) {
+      // Auto-approve: in Sandbox Mode, /api/sandbox/execute already approves
+      // the new Marketplace server-side. Only prompt client-side for wallets.
+      if (!isSandbox) {
+        try {
+          const newest = await readNewestOwnedProperty(previousCount);
+          if (newest && newest.owner.toLowerCase() === account.toLowerCase()) {
             toast.info("Approving marketplace", { msg: "One more approval enables investor purchases." });
             await ugfApprove(newest.propertyToken, newest.marketplace, ethers.MaxUint256);
             toast.success("Marketplace approved", { msg: "Investors can now buy tokens." });
           }
+        } catch (approveErr) {
+          console.warn("Auto-approve failed:", approveErr);
+          toast.info("Created but approval pending", { msg: "Marketplace approval can be retried later." });
         }
-      } catch (approveErr) {
-        // Non-fatal — owner can approve later. Log for debugging.
-        console.warn("Auto-approve failed:", approveErr);
-        toast.info("Created but approval pending", { msg: "Marketplace approval can be retried later." });
       }
 
       toast.success("Property created", { msg: `${name} is now live on-chain.` });
@@ -550,6 +564,7 @@ export default function OwnerDashboard() {
               ugfExecute={ugfExecute}
               ugfApprove={ugfApprove}
               isUGFEnabled={isUGFEnabled}
+              isSandbox={isSandbox}
               canWriteAsOwner={canWriteAsOwner}
               logTx={logTx}
               onRefresh={load}
@@ -815,16 +830,74 @@ function CreatePropertyForm({ value, onChange, onSubmit, onCancel, busy }) {
   );
 }
 
-function OwnedPropertyCard({ item, fmtUsdc, fmtProp, fmtInr, ugfExecute, ugfApprove, isUGFEnabled, canWriteAsOwner, logTx, onRefresh, toast, getReadPropertyContracts, signer }) {
-  const { property: p, totalDeposited, ownerSupply, totalSupply, epochs, cadenceDays, lastDepositAt, holderShares } = item;
+function OwnedPropertyCard({ item, fmtUsdc, fmtProp, fmtInr, ugfExecute, ugfApprove, isUGFEnabled, isSandbox, canWriteAsOwner, logTx, onRefresh, toast, getReadPropertyContracts, signer }) {
+  const { property: p, totalDeposited, ownerSupply, totalSupply, ownerAllowance = 0n, epochs, cadenceDays, lastDepositAt, holderShares } = item;
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
+  const [approvingSupply, setApprovingSupply] = useState(false);
   const [lastTxHash, setLastTxHash] = useState(null);
   const [validationErr, setValidationErr] = useState(null);
+  // Itemized Monthly Rent Breakdown (Proof-of-Yield Slip)
+  const [showSlip, setShowSlip] = useState(false);
+  const [monthLabel, setMonthLabel] = useState("");
+  const [grossRent, setGrossRent] = useState("");
+  const [maintenanceCost, setMaintenanceCost] = useState("");
+  const [slipNote, setSlipNote] = useState("");
+  const [editingEpoch, setEditingEpoch] = useState(null); // epoch object being edited
+  const [editMonth, setEditMonth] = useState("");
+  const [editGross, setEditGross] = useState("");
+  const [editMaint, setEditMaint] = useState("");
+  const [editNote, setEditNote] = useState("");
+  const [savingStmt, setSavingStmt] = useState(false);
+
+  function openStatementEditor(ep) {
+    setEditingEpoch(ep);
+    setEditMonth(ep.monthLabel || "");
+    setEditGross(ep.grossRent != null ? String(ep.grossRent) : "");
+    setEditMaint(ep.maintenanceCost != null && ep.maintenanceCost !== 0 ? String(ep.maintenanceCost) : "");
+    setEditNote(ep.note || "");
+  }
+
+  async function saveEpochStatement() {
+    if (!editingEpoch) return;
+    setSavingStmt(true);
+    try {
+      const r = await fetch(`${BACKEND_URL}/api/properties/${item.id}/epochs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          epochIndex: editingEpoch.id,
+          amount: Number(editingEpoch.total) / 1e6,
+          amountRaw: editingEpoch.total.toString(),
+          timestamp: editingEpoch.ts,
+          txHash: editingEpoch.txHash || undefined,
+          depositor: p.owner,
+          monthLabel: editMonth.trim() || undefined,
+          grossRent: editGross !== "" ? Number(editGross) : undefined,
+          maintenanceCost: editMaint !== "" ? Number(editMaint) : undefined,
+          note: editNote.trim() || undefined,
+        }),
+      });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        throw new Error(d?.error || `HTTP ${r.status}`);
+      }
+      toast.success(`Statement saved for Epoch #${editingEpoch.id}`, {
+        msg: "Investors can now view this rent breakdown on Claim Rent.",
+      });
+      setEditingEpoch(null);
+      await onRefresh();
+    } catch (e) {
+      toast.error("Could not save statement", { msg: (e.message || "").slice(0, 140) });
+    } finally {
+      setSavingStmt(false);
+    }
+  }
 
   const ownerSupplyNum = Number(ethers.formatEther(ownerSupply));
   const totalSupplyNum = totalSupply ? Number(ethers.formatEther(totalSupply)) : 0;
   const distributedNum = Math.max(0, totalSupplyNum - ownerSupplyNum);
+  const needsPrimaryApproval = ownerSupply > 0n && ownerAllowance < ownerSupply;
 
   function validate(value) {
     const v = String(value ?? "").trim();
@@ -832,9 +905,26 @@ function OwnedPropertyCard({ item, fmtUsdc, fmtProp, fmtInr, ugfExecute, ugfAppr
     if (!/^\d+(\.\d{1,2})?$/.test(v)) return "Up to 2 decimal places";
     const n = Number(v);
     if (!Number.isFinite(n)) return "Invalid number";
-    if (n < 0.01) return "Minimum 0.01 MockUSDC";
+    if (n < 1) return "Minimum 1.00 USDC (spam-epoch protection)";
     if (n > 1_000_000) return "Maximum 1,000,000 MockUSDC";
     return null;
+  }
+
+  async function handleApproveSupply() {
+    if (!canWriteAsOwner) return;
+    setApprovingSupply(true);
+    try {
+      await ugfApprove(p.propertyToken, p.marketplace, ethers.MaxUint256, {
+        propertyId: item.id,
+        explicitApproveOwner: true,
+      });
+      toast.success("Primary sales enabled", { msg: `Marketplace approved for ${p.name}.` });
+      await onRefresh();
+    } catch (e) {
+      toast.error("Approval failed", { msg: (e.reason || e.message || "").slice(0, 160) });
+    } finally {
+      setApprovingSupply(false);
+    }
   }
 
   async function handleDeposit() {
@@ -848,14 +938,14 @@ function OwnedPropertyCard({ item, fmtUsdc, fmtProp, fmtInr, ugfExecute, ugfAppr
     const usdcRaw = BigInt(Math.floor(parseFloat(amount) * 1e6));
     setBusy(true);
     try {
-      // Both approve + deposit go directly via MetaMask so msg.sender = owner.
-      // The contract has `onlyOwner` on depositRental, and we need the approval
-      // to be mined before the deposit (UGF async timing caused race conditions).
-      toast.info("Step 1/2 — Approving USDC", { msg: "Confirm in MetaMask to allow USDC spending." });
-      await ugfApprove(CONTRACT_ADDRESSES.mockUsdc, p.rentalDistribution, usdcRaw);
-
-      toast.info("Step 2/2 — Depositing rent", { msg: "Confirm in MetaMask to create a new epoch." });
-      const receipt = await ugfExecute(p.rentalDistribution, RENTAL_DISTRIBUTION_ABI, "depositRental", [usdcRaw]);
+      if (!isSandbox) {
+        toast.info("Step 1/2 — Approving USDC", { msg: "Confirm in wallet to allow USDC spending." });
+        await ugfApprove(CONTRACT_ADDRESSES.mockUsdc, p.rentalDistribution, usdcRaw, { propertyId: item.id });
+        toast.info("Step 2/2 — Depositing rent", { msg: "Confirm in wallet to create a new epoch." });
+      } else {
+        toast.info("Depositing rent (Sandbox)", { msg: "Server Demo Owner wallet is settling on Base Sepolia…" });
+      }
+      const receipt = await ugfExecute(p.rentalDistribution, RENTAL_DISTRIBUTION_ABI, "depositRental", [usdcRaw], { propertyId: item.id });
       const txHash = receipt?.hash || receipt?.transactionHash || null;
       setLastTxHash(txHash);
       logTx({
@@ -863,19 +953,17 @@ function OwnedPropertyCard({ item, fmtUsdc, fmtProp, fmtInr, ugfExecute, ugfAppr
         type: "deposit",
         propertyId: item.id,
         amount: parseFloat(amount),
-        gasMethod: isUGFEnabled ? "ugf" : "eth",
+        gasMethod: isSandbox ? "sandbox" : "eth",
       });
       toast.success("Rent deposited", { msg: `${fmtUsdc(usdcRaw)} added to a new epoch.` });
-      setAmount("");
 
-      // Persist epoch to backend immediately (fast-path for instant UI update)
+      // Persist epoch + optional itemized rent statement to backend (fast-path)
       try {
         const { rental: rentalRo } = getReadPropertyContracts({
           propertyToken: p.propertyToken,
           rentalDistribution: p.rentalDistribution,
           marketplace: p.marketplace,
         });
-        // Wait briefly for the block, then read the new epoch count
         await new Promise((r) => setTimeout(r, 2000));
         const newEpochCount = Number(await rentalRo.epochCount());
         const lastIdx = newEpochCount - 1;
@@ -891,6 +979,10 @@ function OwnedPropertyCard({ item, fmtUsdc, fmtProp, fmtInr, ugfExecute, ugfAppr
               timestamp: Number(ts),
               txHash,
               depositor: p.owner,
+              monthLabel: monthLabel.trim() || undefined,
+              grossRent: grossRent !== "" ? Number(grossRent) : undefined,
+              maintenanceCost: maintenanceCost !== "" ? Number(maintenanceCost) : undefined,
+              note: slipNote.trim() || undefined,
             }),
           });
         }
@@ -898,6 +990,11 @@ function OwnedPropertyCard({ item, fmtUsdc, fmtProp, fmtInr, ugfExecute, ugfAppr
         console.warn("Epoch save to backend failed (non-fatal):", saveErr);
       }
 
+      setAmount("");
+      setMonthLabel("");
+      setGrossRent("");
+      setMaintenanceCost("");
+      setSlipNote("");
       await onRefresh();
     } catch (e) {
       toast.error("Deposit failed", { msg: (e.reason || e.message || "").slice(0, 160) });
@@ -955,11 +1052,26 @@ function OwnedPropertyCard({ item, fmtUsdc, fmtProp, fmtInr, ugfExecute, ugfAppr
             ? <div className="text-xs text-muted" style={{ alignSelf: "center" }}>
                 <Icon name="info" size={11} /> Holder concentration loading…
               </div>
-            : <HolderConcentrationStrip shares={holderShares} label="Top-5 share" />
+            : holderShares.length === 0
+              ? <div className="text-xs text-muted" style={{ alignSelf: "center" }}>
+                  <Icon name="users" size={11} /> Live holder list on <Link to={`/property/${item.id}`} style={{ fontWeight: 600 }}>property page →</Link>
+                </div>
+              : <HolderConcentrationStrip shares={holderShares} label="Top-5 share" />
           }
           <div style={{ gridColumn: "1 / -1", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
             <EpochCadenceIndicator cadenceDays={cadenceDays} lastDepositAt={lastDepositAt} />
-            {lastTxHash && <OnChainBadge txHash={lastTxHash} label="Last deposit" />}
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              {needsPrimaryApproval && canWriteAsOwner && (
+                <button
+                  className="btn btn-gold btn-sm"
+                  onClick={handleApproveSupply}
+                  disabled={approvingSupply}
+                >
+                  {approvingSupply ? "Approving…" : <><Icon name="check" size={11} /> Approve primary sales</>}
+                </button>
+              )}
+              {lastTxHash && <OnChainBadge txHash={lastTxHash} label="Last deposit" />}
+            </div>
           </div>
         </div>
 
@@ -971,11 +1083,58 @@ function OwnedPropertyCard({ item, fmtUsdc, fmtProp, fmtInr, ugfExecute, ugfAppr
           border: "1px solid var(--border)",
           marginBottom: 16,
         }}>
-          <h3 style={{ fontSize: 14, fontWeight: 700, marginBottom: 10, display: "flex", alignItems: "center", gap: 8 }}>
+          <h3 style={{ fontSize: 14, fontWeight: 700, marginBottom: 10, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <Icon name="send" size={14} className="text-accent" />
             Deposit rent
             <span className="text-xs text-muted" style={{ fontWeight: 400, marginLeft: 4 }}>→ creates a new epoch for all token holders</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              style={{ marginLeft: "auto", fontSize: 11 }}
+              onClick={() => setShowSlip((v) => !v)}
+            >
+              <Icon name="receipt" size={11} /> {showSlip ? "Hide statement" : "Add rent breakdown"}
+            </button>
           </h3>
+
+          {showSlip && (
+            <div style={{
+              display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 10,
+              padding: 12, marginBottom: 12, borderRadius: 8,
+              background: "var(--bg-card)", border: "1px dashed var(--border)",
+            }}>
+              <div className="form-group">
+                <label className="form-label" style={{ fontSize: 11 }}>Statement month</label>
+                <input className="form-input" placeholder="e.g. Dec 2026" value={monthLabel} onChange={(e) => setMonthLabel(e.target.value)} />
+              </div>
+              <div className="form-group">
+                <label className="form-label" style={{ fontSize: 11 }}>Gross rent ($)</label>
+                <input className="form-input" type="number" min="0" step="0.01" placeholder="1200.00" value={grossRent}
+                  onChange={(e) => {
+                    const g = e.target.value;
+                    setGrossRent(g);
+                    const net = (parseFloat(g) || 0) - (parseFloat(maintenanceCost) || 0);
+                    if (net > 0) setAmount(net.toFixed(2));
+                  }}
+                />
+              </div>
+              <div className="form-group">
+                <label className="form-label" style={{ fontSize: 11 }}>Maintenance / fees ($)</label>
+                <input className="form-input" type="number" min="0" step="0.01" placeholder="200.00" value={maintenanceCost}
+                  onChange={(e) => {
+                    const m = e.target.value;
+                    setMaintenanceCost(m);
+                    const net = (parseFloat(grossRent) || 0) - (parseFloat(m) || 0);
+                    if (net > 0) setAmount(net.toFixed(2));
+                  }}
+                />
+              </div>
+              <div className="form-group" style={{ gridColumn: "1 / -1" }}>
+                <label className="form-label" style={{ fontSize: 11 }}>Note for investors (optional)</label>
+                <input className="form-input" placeholder="e.g. Plumbing repair receipt #402 deducted" value={slipNote} onChange={(e) => setSlipNote(e.target.value)} />
+              </div>
+            </div>
+          )}
           <div className="flex gap-3 items-end flex-wrap">
             <div className="form-group" style={{ flex: 1, minWidth: 180 }}>
               <label className="form-label">USDC amount</label>
@@ -997,7 +1156,7 @@ function OwnedPropertyCard({ item, fmtUsdc, fmtProp, fmtInr, ugfExecute, ugfAppr
           <div style={{ marginTop: 12, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <UGFBadge />
-              <GasMethodBadge method={isUGFEnabled ? "ugf" : "eth"} compact />
+              <GasMethodBadge method={isSandbox ? "sandbox" : "eth"} compact />
               <ContractMethodBadge contractName="RentalDistribution" methodName="depositRental" address={p.rentalDistribution} />
             </div>
             {amount && !validationErr && <CostBanner
@@ -1020,17 +1179,62 @@ function OwnedPropertyCard({ item, fmtUsdc, fmtProp, fmtInr, ugfExecute, ugfAppr
             <div className="table-wrap" style={{ background: "var(--bg-elevated)", borderRadius: "var(--radius-md)", border: "1px solid var(--border)" }}>
               <table>
                 <thead>
-                  <tr><th>#</th><th>Amount</th><th>Date</th></tr>
+                  <tr><th>#</th><th>Amount</th><th>Date</th><th>Statement</th></tr>
                 </thead>
                 <tbody>
-                  {epochs.slice(-5).reverse().map((e) => (
-                    <tr key={e.id}>
-                      <td className="text-muted text-sm">#{e.id}</td>
-                      <td className="font-bold" style={{ color: "var(--amber-400)" }}>{fmtUsdc(e.total)}</td>
-                      <td className="text-muted text-sm">
-                        {new Date(e.ts * 1000).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}
-                      </td>
-                    </tr>
+                  {epochs.slice(0, 5).map((e) => (
+                    <React.Fragment key={e.id}>
+                      <tr>
+                        <td className="text-muted text-sm">
+                          #{e.id}
+                          {e.monthLabel && <div className="text-xs" style={{ fontWeight: 600, color: "var(--text-primary)" }}>{e.monthLabel}</div>}
+                        </td>
+                        <td className="font-bold" style={{ color: "var(--amber-400)" }}>
+                          {fmtUsdc(e.total)}
+                          {(e.grossRent != null || e.note) && (
+                            <div className="text-xs text-muted" style={{ fontWeight: 400, marginTop: 2 }}>
+                              {e.grossRent != null && `Gross $${Number(e.grossRent).toFixed(2)} − Maint. $${Number(e.maintenanceCost || 0).toFixed(2)}`}
+                              {e.note && `${e.grossRent != null ? " · " : ""}${e.note}`}
+                            </div>
+                          )}
+                        </td>
+                        <td className="text-muted text-sm">
+                          {new Date(e.ts * 1000).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}
+                        </td>
+                        <td>
+                          {canWriteAsOwner ? (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ fontSize: 11, padding: "4px 8px" }}
+                              onClick={() => editingEpoch?.id === e.id ? setEditingEpoch(null) : openStatementEditor(e)}
+                            >
+                              <Icon name="receipt" size={11} /> {e.monthLabel || e.grossRent != null || e.note ? "Edit" : "Add statement"}
+                            </button>
+                          ) : (
+                            <span className="text-xs text-muted">—</span>
+                          )}
+                        </td>
+                      </tr>
+                      {editingEpoch?.id === e.id && (
+                        <tr>
+                          <td colSpan={4} style={{ background: "var(--bg-card)", padding: 12 }}>
+                            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 8 }}>
+                              <input className="form-input" placeholder="Month (e.g. Dec 2026)" value={editMonth} onChange={(ev) => setEditMonth(ev.target.value)} />
+                              <input className="form-input" type="number" step="0.01" placeholder="Gross rent ($)" value={editGross} onChange={(ev) => setEditGross(ev.target.value)} />
+                              <input className="form-input" type="number" step="0.01" placeholder="Maintenance ($)" value={editMaint} onChange={(ev) => setEditMaint(ev.target.value)} />
+                              <input className="form-input" style={{ gridColumn: "1 / -1" }} placeholder="Note for investors (e.g. Plumbing repair deducted)" value={editNote} onChange={(ev) => setEditNote(ev.target.value)} />
+                            </div>
+                            <div className="flex gap-2 justify-end" style={{ marginTop: 8 }}>
+                              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingEpoch(null)}>Cancel</button>
+                              <button type="button" className="btn btn-primary btn-sm" onClick={saveEpochStatement} disabled={savingStmt}>
+                                {savingStmt ? "Saving…" : "Save statement"}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
                   ))}
                 </tbody>
               </table>

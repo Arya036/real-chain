@@ -38,6 +38,7 @@ function Navbar() {
   const {
     account, usdcBalance, connecting, connect, error, fmtAddr,
     isCorrectNetwork, roleHint, switchToExpectedNetwork, switchAccount, disconnect,
+    isSandbox, sandboxRole, sandboxAvailable, enterSandbox, exitSandbox,
   } = useWeb3();
   const navigate = useNavigate();
   const [walletOpen, setWalletOpen] = useState(false);
@@ -80,9 +81,13 @@ function Navbar() {
     };
   }, [settingsOpen]);
 
-  // Persist the connected wallet to the backend (best-effort, non-blocking).
+  // Persist the connected wallet to the backend (best-effort, deduplicated).
+  const lastReportedRef = useRef("");
   useEffect(() => {
-    if (!account) return;
+    if (!account) { lastReportedRef.current = ""; return; }
+    const key = `${account.toLowerCase()}:${(roleHint || "unknown").toLowerCase()}`;
+    if (lastReportedRef.current === key) return;
+    lastReportedRef.current = key;
     fetch(`${BACKEND_URL}/api/users/connect`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -95,12 +100,16 @@ function Navbar() {
     try { await switchToExpectedNetwork(); } finally { setSwitching(false); }
   }
 
-  const dashboardHref = isAuthenticated
-    ? dashboardForRole(authUser?.role)
-    : roleHint === "Owner" ? "/owner" : "/investor";
+  const dashboardHref = isSandbox
+    ? (sandboxRole === "owner" ? "/owner" : "/investor")
+    : isAuthenticated
+      ? dashboardForRole(authUser?.role)
+      : roleHint === "Owner" ? "/owner" : "/investor";
   const isOwnerSession = isAuthenticated && authUser?.role === "owner";
-  const isOwnerNav = isOwnerSession || (!isAuthenticated && roleHint === "Owner");
-  const authRoleLabel = authUser?.role === "tenant" ? "Investor" : "Owner";
+  const isOwnerNav = isSandbox
+    ? sandboxRole === "owner"
+    : (isOwnerSession || (!isAuthenticated && roleHint === "Owner"));
+  const authRoleLabel = authUser?.role === "owner" ? "Owner" : "Investor";
 
   return (
     <>
@@ -133,6 +142,9 @@ function Navbar() {
           </div>
 
           <div className="navbar-actions">
+            {/* Live gas pill when Smart Agent gas optimizer is enabled */}
+            <GasIndicator />
+
             {/* Hamburger button — visible only on mobile via CSS */}
             <button
               className="hamburger-btn"
@@ -142,7 +154,90 @@ function Navbar() {
             >
               <span className={`hamburger-line ${mobileOpen ? "is-open" : ""}`} />
             </button>
-            {isAuthenticated ? (
+
+            {/* ── 1-Click Recruiter Sandbox Switcher ────────────────── */}
+            {isSandbox ? (
+              <div
+                style={{
+                  display: "inline-flex", alignItems: "center", gap: 4,
+                  padding: "3px 4px", borderRadius: 999,
+                  background: "var(--accent-lime, #B9FF66)",
+                  border: "1px solid #191A23", fontSize: 12, fontWeight: 700,
+                }}
+                role="group"
+                aria-label="Sandbox role switcher"
+              >
+                <span style={{ padding: "0 6px", color: "#191A23", fontSize: 11 }}>Sandbox</span>
+                <button
+                  type="button"
+                  onClick={() => enterSandbox("owner")}
+                  style={{
+                    padding: "3px 9px", borderRadius: 999, border: "none", cursor: "pointer",
+                    fontSize: 11, fontWeight: 700,
+                    background: sandboxRole === "owner" ? "#191A23" : "transparent",
+                    color: sandboxRole === "owner" ? "#fff" : "#191A23",
+                  }}
+                >
+                  Owner
+                </button>
+                <button
+                  type="button"
+                  onClick={() => enterSandbox("investor")}
+                  style={{
+                    padding: "3px 9px", borderRadius: 999, border: "none", cursor: "pointer",
+                    fontSize: 11, fontWeight: 700,
+                    background: sandboxRole === "investor" ? "#191A23" : "transparent",
+                    color: sandboxRole === "investor" ? "#fff" : "#191A23",
+                  }}
+                >
+                  Investor
+                </button>
+                <button
+                  type="button"
+                  onClick={exitSandbox}
+                  title="Exit Sandbox Mode"
+                  aria-label="Exit Sandbox Mode"
+                  style={{
+                    padding: "3px 7px", borderRadius: 999, border: "none", cursor: "pointer",
+                    background: "transparent", color: "#191A23", fontSize: 12, lineHeight: 1,
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            ) : sandboxAvailable ? (
+              <button
+                type="button"
+                className="btn btn-gold btn-sm"
+                onClick={() => enterSandbox("investor")}
+                title="Explore live Base Sepolia contracts without installing MetaMask"
+              >
+                <Icon name="bolt" size={12} /> Try Sandbox
+              </button>
+            ) : null}
+
+            {/* ── Settings popover (Theme + Smart Gas Optimizer) ─────── */}
+            <div ref={settingsWrapRef} style={{ position: "relative" }}>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setSettingsOpen((o) => !o)}
+                aria-label="Settings"
+                aria-expanded={settingsOpen}
+                title="Theme & settings"
+              >
+                <Icon name="settings" size={15} />
+              </button>
+              {settingsOpen && (
+                <SettingsPopover
+                  isUGFEnabled={isUGFEnabled}
+                  setUGFEnabled={setUGFEnabled}
+                  onClose={() => setSettingsOpen(false)}
+                />
+              )}
+            </div>
+
+            {isAuthenticated && !isSandbox ? (
               <>
                 <span className={`role-badge ${authUser?.role === "owner" ? "is-owner" : "is-investor"}`} title={authUser?.email}>
                   <Icon name={authUser?.role === "owner" ? "building" : "coins"} size={11} /> {authRoleLabel}
@@ -151,7 +246,7 @@ function Navbar() {
                   <Icon name="logout" size={16} />
                 </button>
               </>
-            ) : account && roleHint && roleHint !== "Unknown" ? (
+            ) : account && !isSandbox && roleHint && roleHint !== "Unknown" ? (
               <span className={`role-badge ${roleHint === "Owner" ? "is-owner" : "is-investor"}`}>
                 <Icon name={roleHint === "Owner" ? "star" : "users"} size={11} /> {roleHint}
               </span>
@@ -161,14 +256,14 @@ function Navbar() {
                 <NavLink to="/signup" className="btn btn-secondary btn-sm">Sign up</NavLink>
               </div>
             ) : null}
-            {!isCorrectNetwork && account && (
+            {!isCorrectNetwork && account && !isSandbox && (
               <button className="btn btn-secondary btn-sm" onClick={handleSwitch} disabled={switching}>
                 <Icon name="alert" size={12} /> {switching ? "Switching…" : "Wrong network"}
               </button>
             )}
 
             {/* ── Wallet button / dropdown ───────────────────────────── */}
-            {account ? (
+            {account && !isSandbox ? (
               <div ref={walletWrapRef} style={{ position: "relative" }}>
                 <button
                   className="btn-wallet connected"
@@ -257,6 +352,16 @@ function Navbar() {
               <Icon name="info" size={16} /> About
             </NavLink>
             <hr style={{ border: "none", borderTop: "1px solid var(--border-soft)", margin: "8px 0" }} />
+            {sandboxAvailable && (
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+                <button className="btn btn-secondary btn-sm" onClick={() => { enterSandbox("owner"); setMobileOpen(false); }}>
+                  Demo Owner
+                </button>
+                <button className="btn btn-gold btn-sm" onClick={() => { enterSandbox("investor"); setMobileOpen(false); }}>
+                  Demo Investor
+                </button>
+              </div>
+            )}
             {!account && (
               <button className="btn btn-primary btn-full" onClick={() => { connect(); setMobileOpen(false); }}>
                 <Icon name="wallet" size={14} /> Connect wallet
@@ -309,31 +414,16 @@ function SettingsPopover({ isUGFEnabled, setUGFEnabled, onClose }) {
         </button>
       </div>
 
-      <div className="settings-section-head" style={{ marginTop: 18 }}>Demo controls</div>
-
-      {/* UGF gasless toggle */}
-      <div className="settings-row">
-        <div className="settings-row-text">
-          <div className="settings-row-title">
-            <Icon name="bolt" size={12} /> UGF gasless mode
-          </div>
-          <div className="settings-row-desc">
-            {isUGFEnabled ? "Gas paid in Mock USD" : "Gas paid in ETH (will fail with 0 ETH)"}
-          </div>
-        </div>
-        <Switch checked={isUGFEnabled} onChange={setUGFEnabled} id="ugf-toggle" />
-      </div>
-
-      <div className="settings-section-head" style={{ marginTop: 18 }}>Smart Agent</div>
+      <div className="settings-section-head" style={{ marginTop: 18 }}>Smart Gas Optimizer</div>
 
       {/* Smart gas optimizer — no API key needed */}
       <div className="settings-row">
         <div className="settings-row-text">
           <div className="settings-row-title">
-            <Icon name="trending" size={12} /> Smart gas optimizer
+            <Icon name="trending" size={12} /> Live gas readings
           </div>
           <div className="settings-row-desc">
-            Live gas readings and rule-based timing suggestions. No API key needed.
+            Rolling percentile gas indicator and timing suggestions on Base Sepolia L2.
           </div>
         </div>
         <Switch checked={smartGas} onChange={setSmartGas} id="smart-gas-toggle" />
@@ -382,9 +472,12 @@ function ProtectedRoute({ children }) {
 
 function OwnerRoute({ children }) {
   const { isAuthenticated, user } = useAuth();
-  const { account, roleHint } = useWeb3();
+  const { account, isSandbox, sandboxRole } = useWeb3();
   if (!isAuthenticated && !account) return <Navigate to="/login" replace />;
-  if (isAuthenticated && user?.role === "tenant") return <Navigate to="/investor" replace />;
+  if (isSandbox && sandboxRole === "investor") return <Navigate to="/investor" replace />;
+  if (isAuthenticated && !isSandbox && (user?.role === "tenant" || user?.role === "investor")) {
+    return <Navigate to="/investor" replace />;
+  }
   return children;
 }
 

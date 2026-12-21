@@ -8,7 +8,10 @@ const mongoose = require("mongoose");
 function requireDb(req, res, next) {
   if (mongoose.connection.readyState !== 1) {
     if (req.method === "GET") {
-      // For reads, return empty results gracefully
+      // Single-object endpoints expect an object, list endpoints expect [].
+      if (req.baseUrl === "/api/stats" || req.path.startsWith("/stats")) {
+        return res.json({});
+      }
       return res.json([]);
     }
     return res.status(503).json({
