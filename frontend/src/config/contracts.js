@@ -27,7 +27,7 @@ export const NETWORK_MODE     = _MODE === "local" ? "local" : "baseSepolia";
 export const NETWORK_CHAIN_ID = NETWORK_MODE === "local" ? 31337 : 84532;
 
 // ─── Backend (Express + MongoDB) ─────────────────────────────────────────────
-export const BACKEND_URL   = import.meta.env.VITE_BACKEND_URL || "http://localhost:5000";
+export const BACKEND_URL   = (import.meta.env.VITE_BACKEND_URL || "http://localhost:5000").replace(/\/+$/, "");
 
 // ─── Cost-banner constants (used by Tier 2 / 5D) ─────────────────────────────
 // Static ETH/USD rate is fine for testnet demos. Override via env if needed.

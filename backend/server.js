@@ -30,6 +30,7 @@ const logger = require("./logger");
 const indexer = require("./jobs/indexer");
 
 const app = express();
+app.set("trust proxy", 1); // Render / reverse proxy compatibility for express-rate-limit
 
 // ── Middleware ───────────────────────────────────────────────────────────────
 const ALLOWED_ORIGINS = [

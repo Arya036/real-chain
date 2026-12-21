@@ -35,7 +35,8 @@ const logger = require("../logger");
 
 const POLL_MS = 20_000;
 const UNREACHABLE_BACKOFF_MS = 5 * 60_000; // when RPC is down, sleep 5 minutes before retrying
-const CHUNK_BLOCKS = Number(process.env.INDEXER_CHUNK_BLOCKS) || 10; // tuned for Base Sepolia free-tier RPC (10-block cap); raise on paid RPC
+const CHUNK_BLOCKS = Number(process.env.INDEXER_CHUNK_BLOCKS) || 190; // fits Base Sepolia public RPC 200-block cap; auto-shrinks on stricter RPCs
+const MAX_INITIAL_LOOKBACK = Number(process.env.INDEXER_MAX_LOOKBACK) || 2000; // prevents 300k+ block catch-up stall on fresh DB
 const CHUNK_DELAY_MS = 300;  // pause between chunks to avoid Alchemy 429s
 const RETRY_DELAY_MS = 3000; // backoff on rate-limit before retrying
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -74,6 +75,7 @@ const ABI_RENTAL = [
   "event AllDividendsClaimed(address indexed user,uint256 totalAmount,uint256 epochCount)",
   "event DividendsClaimed(address indexed user,uint256 amount)",
   "function epochCount() view returns (uint256)",
+  "function getEpoch(uint256) view returns (uint256 totalAmount,uint256 snapshotTime,uint256 timestamp)",
 ];
 const ABI_MARKET = [
   "event TokensBought(address indexed buyer,address indexed seller,uint256 tokenAmount,uint256 usdcCost)",
@@ -101,11 +103,15 @@ function getProvider(addrs) {
   return new ethers.JsonRpcProvider(getRpcUrl(addrs));
 }
 
-async function getCheckpoint(chainId, addr, event) {
+async function getCheckpoint(chainId, addr, event, latest) {
   const row = await IndexerCheckpoint.findOne({
     chainId, contractAddress: addr.toLowerCase(), eventName: event,
   });
-  return row?.lastBlock ?? START_BLOCK;
+  if (row?.lastBlock != null) return row.lastBlock;
+  if (Number.isFinite(latest) && latest > 0) {
+    return Math.max(START_BLOCK, latest - MAX_INITIAL_LOOKBACK);
+  }
+  return START_BLOCK;
 }
 async function setCheckpoint(chainId, addr, event, block) {
   await IndexerCheckpoint.findOneAndUpdate(
@@ -115,22 +121,38 @@ async function setCheckpoint(chainId, addr, event, block) {
   );
 }
 
-// Generic chunked log scanner. Calls `handler(log)` for every event found,
-// persists the new checkpoint after each chunk so a crash mid-scan resumes
-// from the last successful chunk rather than the start.
-// Includes retry-with-backoff for 429 rate limits (Alchemy free tier).
+// Generic chunked log scanner. Adapts chunk size automatically when RPC
+// providers enforce smaller eth_getLogs block ranges (e.g. Alchemy free tier
+// = 10 blocks, Base Sepolia public RPC = 200 blocks).
 async function scanLogs(provider, contract, eventName, fromBlock, latest, handler, ctx) {
   let cursor = fromBlock;
+  let chunk = CHUNK_BLOCKS;
   while (cursor <= latest) {
-    const to = Math.min(cursor + CHUNK_BLOCKS - 1, latest);
+    const to = Math.min(cursor + chunk - 1, latest);
     let logs = [];
     let retries = 0;
+    let shrunk = false;
     while (retries < 3) {
       try {
         logs = await contract.queryFilter(eventName, cursor, to);
         break; // success
       } catch (e) {
-        const is429 = e.message?.includes('429') || e.message?.includes('exceeded');
+        const msg = String(e?.error?.message || e?.message || "");
+        const capMatch = msg.match(/limited to a (\d+) range/i) || msg.match(/up to a (\d+) block range/i) || msg.match(/max block range (\d+)/i);
+        if (capMatch) {
+          const cap = Math.max(1, Number(capMatch[1]));
+          if (cap < chunk) {
+            chunk = cap;
+            shrunk = true;
+            break; // retry outer loop immediately with smaller chunk
+          }
+        }
+        if (/block range|range too large|exceeds max/i.test(msg) && chunk > 10) {
+          chunk = 10;
+          shrunk = true;
+          break;
+        }
+        const is429 = msg.includes("429") || msg.includes("exceeded");
         if (is429 && retries < 2) {
           retries++;
           await sleep(RETRY_DELAY_MS * retries);
@@ -140,6 +162,7 @@ async function scanLogs(provider, contract, eventName, fromBlock, latest, handle
         return; // bail out; next tick will retry the same range
       }
     }
+    if (shrunk) continue;
     for (const log of logs) {
       try { await handler(log, ctx); }
       catch (e) { logger.warn({ event: eventName, txHash: log.transactionHash, err: e.message }, "indexer: handler failed"); }
@@ -187,10 +210,112 @@ async function upsertTransaction(doc) {
   }
 }
 
-async function indexFactory(provider, factoryAddr, chainId) {
+// Fast direct-read bootstrap for fresh MongoDB Atlas deployments so Properties,
+// initial Holdings, and historical Epochs hydrate in < 2s without replaying
+// 300k+ historical blocks.
+async function bootstrapDirectState(provider, factory, addrs, chainId) {
+  const onChainCount = Number(await factory.getPropertiesCount());
+  const dbCount = await Property.countDocuments({ chainId });
+  if (onChainCount === 0 || dbCount >= onChainCount) return;
+
+  logger.info({ onChainCount, dbCount, chainId }, "indexer: bootstrapping fresh DB via direct contract reads");
+  for (let i = 0; i < onChainCount; i++) {
+    const p = await factory.properties(i);
+    const ownerLc = String(p.owner || "").toLowerCase();
+    const token = new ethers.Contract(p.propertyToken, ABI_TOKEN, provider);
+    const rental = new ethers.Contract(p.rentalDistribution, ABI_RENTAL, provider);
+    const market = new ethers.Contract(p.marketplace, ABI_MARKET, provider);
+
+    const [tsRaw, ownerBalRaw, pptRaw, epochCountRaw] = await Promise.all([
+      token.totalSupply().catch(() => 0n),
+      token.balanceOf(p.owner).catch(() => 0n),
+      market.pricePerToken().catch(() => 0n),
+      rental.epochCount().catch(() => 0n),
+    ]);
+    const totalSupply = Number(ethers.formatEther(tsRaw));
+    const tokensRemaining = Math.max(0, Number(ethers.formatEther(ownerBalRaw)));
+    const pricePerToken = Number(pptRaw) / 1e6;
+    const epochCount = Number(epochCountRaw);
+
+    let totalRentDeposited = 0;
+    let lastDepositAt = null;
+    for (let j = 0; j < epochCount; j++) {
+      try {
+        const [amt, , ts] = await rental.getEpoch(j);
+        const amountHuman = Number(amt) / 1e6;
+        const tsNum = Number(ts);
+        totalRentDeposited += amountHuman;
+        lastDepositAt = new Date(tsNum * 1000);
+        await Epoch.findOneAndUpdate(
+          { propertyId: i, epochIndex: j },
+          {
+            propertyId: i,
+            epochIndex: j,
+            amount: amountHuman,
+            amountRaw: amt.toString(),
+            timestamp: tsNum,
+            depositor: ownerLc,
+            chainId,
+          },
+          { upsert: true }
+        );
+      } catch { /* skip single unreadable epoch */ }
+    }
+
+    await Property.findOneAndUpdate(
+      { propertyId: i },
+      {
+        propertyId: i,
+        name: p.name,
+        location: p.location,
+        totalValue: Number(p.valueInr),
+        tokenAddress: p.propertyToken,
+        rentalAddress: p.rentalDistribution,
+        marketAddress: p.marketplace,
+        owner: ownerLc,
+        chainId,
+        totalSupply,
+        availableSupply: tokensRemaining,
+        tokensRemaining,
+        pricePerToken,
+        epochCount,
+        totalRentDeposited,
+        lastDepositAt,
+      },
+      { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
+    );
+
+    const existingHoldings = await Holding.countDocuments({ propertyId: i });
+    if (existingHoldings === 0) {
+      if (ownerBalRaw > 0n) {
+        await Holding.findOneAndUpdate(
+          { propertyId: i, wallet: ownerLc },
+          { balance: ownerBalRaw.toString(), chainId },
+          { upsert: true }
+        );
+      }
+      const demoInv = addrs?.demoInvestor || process.env.VITE_DEMO_INVESTOR_ADDRESS;
+      if (demoInv && /^0x[a-fA-F0-9]{40}$/.test(demoInv) && demoInv.toLowerCase() !== ownerLc) {
+        const invBal = await token.balanceOf(demoInv).catch(() => 0n);
+        if (invBal > 0n) {
+          await Holding.findOneAndUpdate(
+            { propertyId: i, wallet: demoInv.toLowerCase() },
+            { balance: invBal.toString(), chainId },
+            { upsert: true }
+          );
+        }
+      }
+    }
+  }
+}
+
+async function indexFactory(provider, factoryAddr, chainId, addrs) {
   const factory = new ethers.Contract(factoryAddr, ABI_FACTORY, provider);
+  await bootstrapDirectState(provider, factory, addrs, chainId).catch((err) => {
+    logger.warn({ err: err.message }, "indexer: direct bootstrap failed; continuing with log scan");
+  });
   const latest = await provider.getBlockNumber();
-  const from = await getCheckpoint(chainId, factoryAddr, "PropertyCreated");
+  const from = await getCheckpoint(chainId, factoryAddr, "PropertyCreated", latest);
   await scanLogs(provider, factory, "PropertyCreated", from, latest, async (log) => {
     const { propertyId, name, propertyToken, rentalDistribution, marketplace, owner } = log.args;
     let location = "";
@@ -226,11 +351,11 @@ async function indexProperty(provider, doc, chainId) {
   const latest = await provider.getBlockNumber();
 
   // Holdings ─ Transfer events
-  const fromT = await getCheckpoint(chainId, doc.tokenAddress, "Transfer");
+  const fromT = await getCheckpoint(chainId, doc.tokenAddress, "Transfer", latest);
   await scanLogs(provider, token, "Transfer", fromT, latest, upsertTransfer, ctx);
 
   // Rent deposits
-  const fromD = await getCheckpoint(chainId, doc.rentalAddress, "RentalDeposited");
+  const fromD = await getCheckpoint(chainId, doc.rentalAddress, "RentalDeposited", latest);
   await scanLogs(provider, rental, "RentalDeposited", fromD, latest, async (log) => {
     const epochIdx = Number(log.args.epochIndex);
     const amountRaw = log.args.amount.toString();
@@ -266,7 +391,7 @@ async function indexProperty(provider, doc, chainId) {
   }, ctx);
 
   // Claims (V1 AllDividendsClaimed + V2 DividendsClaimed)
-  const fromC = await getCheckpoint(chainId, doc.rentalAddress, "AllDividendsClaimed");
+  const fromC = await getCheckpoint(chainId, doc.rentalAddress, "AllDividendsClaimed", latest);
   await scanLogs(provider, rental, "AllDividendsClaimed", fromC, latest, async (log) => {
     await upsertTransaction({
       txHash: log.transactionHash,
@@ -280,7 +405,7 @@ async function indexProperty(provider, doc, chainId) {
     });
   }, ctx);
 
-  const fromC2 = await getCheckpoint(chainId, doc.rentalAddress, "DividendsClaimed");
+  const fromC2 = await getCheckpoint(chainId, doc.rentalAddress, "DividendsClaimed", latest);
   await scanLogs(provider, rental, "DividendsClaimed", fromC2, latest, async (log) => {
     await upsertTransaction({
       txHash: log.transactionHash,
@@ -295,7 +420,7 @@ async function indexProperty(provider, doc, chainId) {
   }, ctx);
 
   // Marketplace events
-  const fromB = await getCheckpoint(chainId, doc.marketAddress, "TokensBought");
+  const fromB = await getCheckpoint(chainId, doc.marketAddress, "TokensBought", latest);
   await scanLogs(provider, market, "TokensBought", fromB, latest, async (log) => {
     await upsertTransaction({
       txHash: log.transactionHash,
@@ -310,7 +435,7 @@ async function indexProperty(provider, doc, chainId) {
     });
   }, ctx);
 
-  const fromL = await getCheckpoint(chainId, doc.marketAddress, "ListingCreated");
+  const fromL = await getCheckpoint(chainId, doc.marketAddress, "ListingCreated", latest);
   await scanLogs(provider, market, "ListingCreated", fromL, latest, async (log) => {
     await upsertTransaction({
       txHash: log.transactionHash,
@@ -325,7 +450,7 @@ async function indexProperty(provider, doc, chainId) {
     });
   }, ctx);
 
-  const fromX = await getCheckpoint(chainId, doc.marketAddress, "ListingCancelled");
+  const fromX = await getCheckpoint(chainId, doc.marketAddress, "ListingCancelled", latest);
   await scanLogs(provider, market, "ListingCancelled", fromX, latest, async (log) => {
     await upsertTransaction({
       txHash: log.transactionHash,
@@ -413,7 +538,7 @@ async function tick() {
   const network = await provider.getNetwork();
   const chainId = Number(network.chainId);
 
-  await indexFactory(provider, addrs.factory, chainId);
+  await indexFactory(provider, addrs.factory, chainId, addrs);
 
   const properties = await Property.find({ chainId });
   for (let i = 0; i < properties.length; i++) {

@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: realchain-backend
+    runtime: node
+    plan: free
+    region: singapore
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ENABLE_INDEXER
+        value: "true"
+      - key: VITE_NETWORK_MODE
+        value: baseSepolia
+      - key: VITE_MOCK_USDC_ADDRESS
+        value: "0xB662899df58B6422d2001a7F6e3964541298B4cC"
+      - key: VITE_PROPERTY_FACTORY_ADDRESS
+        value: "0x07E57389099040B7d86126BA4ef7a859AD0710B7"
+      - key: VITE_DEMO_OWNER_ADDRESS
+        value: "0x6fd2a4eF6C7f8a2825bf5B9Ec5CE091235495ed3"
+      - key: VITE_DEMO_INVESTOR_ADDRESS
+        value: "0xecb8f426f558bdA4019BDf2a2a8a464D5518B7f8"
+      # Secrets — fill these in the Render Dashboard (NEVER commit real values)
+      - key: MONGODB_URI
+        sync: false
+      - key: PRIVATE_KEY
+        sync: false
+      - key: DEMO_INVESTOR_PRIVATE_KEY
+        sync: false
+      - key: BASE_SEPOLIA_RPC_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
