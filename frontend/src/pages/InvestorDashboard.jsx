@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ethers } from "ethers";
+import { useAuth } from "../context/AuthContext";
 import { useWeb3 } from "../context/Web3Context";
 import { useUGF } from "../context/UGFContext";
 import { useToast } from "../components/Toast";
@@ -23,7 +24,8 @@ import OnboardingChecklist from "../components/OnboardingChecklist";
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function InvestorDashboard() {
-  const { account, connect, isSandbox, getReadFactory, getReadPropertyContracts, getPropertyContracts, fmtUsdc, fmtProp, fmtAddr, refreshUsdcBalance } = useWeb3();
+  const { user: authUser, isAuthenticated } = useAuth();
+  const { account, connect, isSandbox, roleHint, getReadFactory, getReadPropertyContracts, fmtUsdc, fmtProp, fmtAddr, refreshUsdcBalance } = useWeb3();
   const { ugfExecute, ugfApprove, logTx } = useUGF();
   const { toast } = useToast();
   const navigate = useNavigate();
@@ -74,7 +76,10 @@ export default function InvestorDashboard() {
           token.totalSupply(),
           rental.epochCount(),
         ]);
-        if (bal > 0n) {
+        // Exclude unsold inventory of properties THIS wallet created so Owner
+        // rebates never masquerade as external investor holdings on /investor.
+        const isSelfOwnedProperty = (p.owner || "").toLowerCase() === account.toLowerCase();
+        if (bal > 0n && !isSelfOwnedProperty) {
           // Also fetch marketplace data for sell UI
           const { market: marketRo } = getReadPropertyContracts({
             propertyToken: p.propertyToken,
@@ -248,7 +253,17 @@ export default function InvestorDashboard() {
             <p>One click claims every pending rent payment across your properties on Base Sepolia L2.</p>
           </div>
           <div className="flex gap-3 items-center">
-            <span className="role-badge is-investor"><Icon name="users" size={12} /> Investor</span>
+            {(() => {
+              const isOwnerView = !isSandbox && (
+                (isAuthenticated && authUser?.role === "owner") ||
+                (!isAuthenticated && roleHint === "Owner")
+              );
+              return (
+                <span className={`role-badge ${isOwnerView ? "is-owner" : "is-investor"}`}>
+                  <Icon name={isOwnerView ? "star" : "users"} size={12} /> {isOwnerView ? "Owner" : "Investor"}
+                </span>
+              );
+            })()}
             <span className="badge badge-muted font-mono"><Icon name="wallet" size={12} /> {fmtAddr(account)}</span>
           </div>
         </div>
@@ -360,7 +375,18 @@ export default function InvestorDashboard() {
           <div className="section">
             <h2 className="section-title"><Icon name="building" size={14} /> Holdings</h2>
             {items.length === 0 ? (
-              <EmptyHoldings onBrowse={() => navigate("/")} />
+              !isSandbox && roleHint === "Owner" ? (
+                <div className="empty-state">
+                  <span className="emoji"><Icon name="building" size={28} /></span>
+                  <h3>This wallet is a property owner</h3>
+                  <p>Unsold shares and owner rent rebates are managed in the Owner Control Room — not the investor portfolio.</p>
+                  <button className="btn btn-primary mt-6" onClick={() => navigate("/owner")}>
+                    Open Owner Dashboard <Icon name="arrowRight" size={13} />
+                  </button>
+                </div>
+              ) : (
+                <EmptyHoldings onBrowse={() => navigate("/marketplace")} />
+              )
             ) : (
               <div className="property-grid">
                 {items.map((it) => (

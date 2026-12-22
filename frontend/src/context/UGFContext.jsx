@@ -5,6 +5,7 @@ import React, {
   useMemo,
 } from "react";
 import { ethers } from "ethers";
+import { useAuth } from "./AuthContext";
 import { useWeb3 } from "./Web3Context";
 import { BACKEND_URL, NETWORK_CHAIN_ID } from "../config/contracts";
 
@@ -41,7 +42,8 @@ function serializeArg(v) {
 }
 
 export function UGFContextProvider({ children }) {
-  const { signer, account, isSandbox, sandboxRole, getReadFactory } = useWeb3();
+  const { isAuthenticated } = useAuth();
+  const { signer, account, isSandbox, sandboxRole, walletBindingStatus, walletBindingMessage, getReadFactory } = useWeb3();
 
   const resolvePropertyId = useCallback(async (target) => {
     const factory = getReadFactory();
@@ -95,13 +97,18 @@ export function UGFContextProvider({ children }) {
     }
 
     // ── Path 2: Direct MetaMask / Privy Wallet Signer ──────────────────────
+    if (isAuthenticated && !isSandbox && walletBindingStatus !== "verified") {
+      throw new Error(
+        walletBindingMessage || "Please verify and match your linked wallet before submitting transactions."
+      );
+    }
     if (!signer) throw new Error("Connect your wallet or enter Sandbox Mode first");
     const iface = new ethers.Interface(abi);
     const data = iface.encodeFunctionData(fnName, args);
     const value = opts.value ?? 0n;
     const sent = await signer.sendTransaction({ to: target, data, value });
     return sent.wait();
-  }, [signer, isSandbox, sandboxRole, resolvePropertyId]);
+  }, [signer, isSandbox, sandboxRole, resolvePropertyId, isAuthenticated, walletBindingStatus, walletBindingMessage]);
 
   const ugfApprove = useCallback(async (tokenAddress, spender, amount, opts = {}) => {
     // Sandbox backend automatically checks & approves ERC-20 allowances server-side

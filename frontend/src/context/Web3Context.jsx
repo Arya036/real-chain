@@ -1,6 +1,7 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from "react";
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { ethers } from "ethers";
+import { useAuth } from "./AuthContext";
 import {
   CONTRACT_ADDRESSES, NETWORK_CHAIN_ID, LOCAL_RPC_URL, SEPOLIA_RPC_URL, BACKEND_URL,
   MOCK_USDC_ABI, PROPERTY_FACTORY_ABI,
@@ -23,6 +24,7 @@ function getReadProvider() {
 }
 
 export function Web3Provider({ children }) {
+  const { user: authUser, token: authToken, isAuthenticated, updateProfile } = useAuth();
   const [provider, setProvider]       = useState(null);
   const [signer, setSigner]           = useState(null);
   const [walletAccount, setWalletAccount] = useState(null);
@@ -32,6 +34,13 @@ export function Web3Provider({ children }) {
   const [connecting, setConnecting]   = useState(false);
   const [error, setError]             = useState(null);
   const [nodeOnline, setNodeOnline]   = useState(null); // null = checking, true/false
+
+  // ── 1:1 Email <-> Wallet SIWE binding state ────────────────────────────────
+  const [walletBindingStatus, setWalletBindingStatus] = useState("none");
+  const [walletBindingMessage, setWalletBindingMessage] = useState("");
+  const [bindingBusy, setBindingBusy] = useState(false);
+  const prevAuthIdRef = useRef(authUser?.id || "");
+  const pendingAccountRedirectRef = useRef(false);
 
   // ── 1-Click Recruiter Sandbox Mode ──────────────────────────────────────────
   const [sandboxRole, setSandboxRole] = useState(() => {
@@ -77,7 +86,16 @@ export function Web3Provider({ children }) {
   const isSandbox = Boolean(
     sandboxRole && sandboxPersonas[sandboxRole]?.address
   );
-  const account = isSandbox ? sandboxPersonas[sandboxRole].address : walletAccount;
+  // Hide account data entirely when an email user tries to connect a wallet
+  // already bound to another user or reserved for 1-Click Sandbox Mode.
+  const isBindingBlocked = Boolean(
+    isAuthenticated &&
+    !isSandbox &&
+    (walletBindingStatus === "conflict" || walletBindingStatus === "sandbox_reserved")
+  );
+  const account = isSandbox
+    ? sandboxPersonas[sandboxRole].address
+    : (isBindingBlocked ? null : walletAccount);
   const chainId = isSandbox ? NETWORK_CHAIN_ID : walletChainId;
   const isCorrectNetwork = isSandbox ? true : walletChainId === NETWORK_CHAIN_ID;
   const sandboxAvailable = Boolean(sandboxPersonas.enabled || (sandboxPersonas.owner && sandboxPersonas.investor));
@@ -187,6 +205,121 @@ export function Web3Provider({ children }) {
     return { provider: _provider, signer: _signer, account: _account, chainId: Number(_network.chainId) };
   }, []);
 
+  // ── Clear wallet state whenever the logged-in email identity changes ────────
+  useEffect(() => {
+    const nextAuthId = authUser?.id || "";
+    if (prevAuthIdRef.current !== nextAuthId) {
+      prevAuthIdRef.current = nextAuthId;
+      setProvider(null);
+      setSigner(null);
+      setWalletAccount(null);
+      setWalletChainId(null);
+      setUsdcBalance("0");
+      setRoleHint(null);
+      setWalletBindingStatus("none");
+      setWalletBindingMessage("");
+      setError(null);
+    }
+  }, [authUser?.id]);
+
+  // ── Verify 1:1 Email <-> Wallet binding whenever auth or wallet changes ─────
+  useEffect(() => {
+    if (!isAuthenticated || isSandbox || !walletAccount) {
+      setWalletBindingStatus("none");
+      setWalletBindingMessage("");
+      return undefined;
+    }
+
+    const activeLc = walletAccount.toLowerCase();
+    const savedLc = (authUser?.assetWallet || "").toLowerCase();
+
+    if (savedLc) {
+      if (savedLc === activeLc) {
+        setWalletBindingStatus("verified");
+        setWalletBindingMessage("");
+      } else {
+        setWalletBindingStatus("mismatch");
+        setWalletBindingMessage(
+          `This account is linked to ${savedLc.slice(0, 6)}…${savedLc.slice(-4)}, but MetaMask is on ${activeLc.slice(0, 6)}…${activeLc.slice(-4)}. Switch accounts in MetaMask to continue.`
+        );
+      }
+      return undefined;
+    }
+
+    let alive = true;
+    setWalletBindingStatus("checking");
+    setWalletBindingMessage("");
+    (async () => {
+      try {
+        const headers = authToken ? { Authorization: `Bearer ${authToken}` } : {};
+        const r = await fetch(`${BACKEND_URL}/api/auth/wallet-status/${activeLc}`, { headers });
+        if (!alive) return;
+        if (!r.ok) {
+          setWalletBindingStatus("needs_binding");
+          setWalletBindingMessage("Sign a free verification message to link this wallet to your account.");
+          return;
+        }
+        const data = await r.json();
+        if (!alive) return;
+        if (data?.isSandboxReserved) {
+          setWalletBindingStatus("sandbox_reserved");
+          setWalletBindingMessage(
+            "This wallet is reserved for 1-Click Sandbox Mode. Create a personal account in MetaMask (Add Account) to link your own wallet."
+          );
+        } else if (data?.isLinked && !data?.ownedByCurrentUser) {
+          setWalletBindingStatus("conflict");
+          setWalletBindingMessage(
+            `Wallet ${walletAccount.slice(0, 6)}…${walletAccount.slice(-4)} is already linked to another RealChain account. Switch to your own account in MetaMask.`
+          );
+        } else {
+          setWalletBindingStatus("needs_binding");
+          setWalletBindingMessage(
+            `Sign a free verification message to permanently link ${walletAccount.slice(0, 6)}…${walletAccount.slice(-4)} to your account.`
+          );
+        }
+      } catch {
+        if (!alive) return;
+        setWalletBindingStatus("needs_binding");
+        setWalletBindingMessage("Sign a free verification message to link this wallet to your account.");
+      }
+    })();
+
+    return () => { alive = false; };
+  }, [isAuthenticated, isSandbox, walletAccount, authUser?.assetWallet, authToken]);
+
+  // ── Cryptographic SIWE wallet linking (zero gas) ────────────────────────────
+  const linkConnectedWallet = useCallback(async () => {
+    if (!isAuthenticated || isSandbox || !walletAccount || !signer) {
+      throw new Error("Log in and connect a MetaMask wallet first.");
+    }
+    setBindingBusy(true);
+    setError(null);
+    try {
+      const nonceRes = await fetch(`${BACKEND_URL}/api/auth/nonce?wallet=${encodeURIComponent(walletAccount)}`);
+      const nonceData = await nonceRes.json().catch(() => ({}));
+      if (!nonceRes.ok || !nonceData?.nonce || !nonceData?.message) {
+        throw new Error(nonceData?.error || "Could not start wallet verification.");
+      }
+      const signature = await signer.signMessage(nonceData.message);
+      await updateProfile({
+        assetWallet: walletAccount,
+        nonce: nonceData.nonce,
+        signature,
+      });
+      setWalletBindingStatus("verified");
+      setWalletBindingMessage("");
+      return true;
+    } catch (e) {
+      const msg = e?.code === 4001 || e?.code === "ACTION_REJECTED"
+        ? "Signature cancelled in MetaMask."
+        : (e?.message || "Wallet verification failed.");
+      setError(msg);
+      throw new Error(msg);
+    } finally {
+      setBindingBusy(false);
+    }
+  }, [isAuthenticated, isSandbox, walletAccount, signer, updateProfile]);
+
   const connect = useCallback(async () => {
     setError(null);
     if (!window.ethereum) {
@@ -199,7 +332,26 @@ export function Web3Provider({ children }) {
       setSandboxRole(null);
       try { window.sessionStorage.removeItem(SANDBOX_KEY); } catch { /* ignore */ }
 
-      await window.ethereum.request({ method: "eth_requestAccounts" });
+      // On authenticated email sessions, force MetaMask's account picker so a
+      // shared browser never silently hands Person A's cached wallet to Person B.
+      if (isAuthenticated) {
+        try {
+          await window.ethereum.request({
+            method: "wallet_requestPermissions",
+            params: [{ eth_accounts: {} }],
+          });
+        } catch (permErr) {
+          if (permErr?.code === 4001) return;
+          if (permErr?.code === -32601) {
+            await window.ethereum.request({ method: "eth_requestAccounts" });
+          } else {
+            throw permErr;
+          }
+        }
+      } else {
+        await window.ethereum.request({ method: "eth_requestAccounts" });
+      }
+
       localStorage.removeItem("realchain-disconnected");
       await hydrateWallet(window.ethereum);
       const path = location.pathname || "/";
@@ -212,9 +364,9 @@ export function Web3Provider({ children }) {
     } finally {
       setConnecting(false);
     }
-  }, [hydrateWallet, navigate, location.pathname]);
+  }, [hydrateWallet, navigate, location.pathname, isAuthenticated]);
 
-  // ── Auto-restore from MetaMask on mount (skip if in Sandbox or disconnected) ─
+  // ── Auto-restore from MetaMask on mount (skip if disconnected or wrong email binding) ─
   useEffect(() => {
     if (!window.ethereum) return undefined;
     if (localStorage.getItem("realchain-disconnected") === "1") return undefined;
@@ -223,13 +375,19 @@ export function Web3Provider({ children }) {
       try {
         const accounts = await window.ethereum.request({ method: "eth_accounts" });
         if (!alive || !accounts?.length) return;
+        // When logged in with email/password, only auto-restore if MetaMask's
+        // active account matches the user's cryptographically linked wallet.
+        if (isAuthenticated) {
+          const saved = (authUser?.assetWallet || "").toLowerCase();
+          if (!saved || saved !== String(accounts[0]).toLowerCase()) return;
+        }
         await hydrateWallet(window.ethereum);
       } catch {
         // Silent restore failure should not block read-only browsing.
       }
     })();
     return () => { alive = false; };
-  }, [hydrateWallet]);
+  }, [hydrateWallet, isAuthenticated, authUser?.assetWallet]);
 
   // ── Switch MetaMask to configured project network ─────────────────────────
   const switchToExpectedNetwork = useCallback(async () => {
@@ -376,7 +534,9 @@ export function Web3Provider({ children }) {
         setWalletAccount(null);
         setSigner(null);
         setWalletChainId(null);
+        setRoleHint(null);
       } else {
+        pendingAccountRedirectRef.current = true;
         hydrateWallet(window.ethereum).catch((e) => setError(e.message || "Connection failed"));
       }
     };
@@ -388,6 +548,19 @@ export function Web3Provider({ children }) {
       window.ethereum.removeListener("chainChanged", onChain);
     };
   }, [hydrateWallet]);
+
+  // ── Auto-redirect when switching MetaMask accounts in wallet-only mode ─────
+  useEffect(() => {
+    if (!pendingAccountRedirectRef.current) return;
+    if (isSandbox || isAuthenticated || !account || !roleHint || roleHint === "Unknown") return;
+    pendingAccountRedirectRef.current = false;
+    const p = location.pathname;
+    if (roleHint === "Owner" && (p === "/investor" || p === "/dividends")) {
+      navigate("/owner", { replace: true });
+    } else if (roleHint === "Investor" && (p === "/owner" || p === "/admin")) {
+      navigate("/investor", { replace: true });
+    }
+  }, [account, roleHint, isSandbox, isAuthenticated, location.pathname, navigate]);
 
   // ── Contract getters ──────────────────────────────────────────────────────
   const getFactory = () =>
@@ -427,8 +600,10 @@ export function Web3Provider({ children }) {
 
   return (
     <Web3Context.Provider value={{
-      provider, signer, account, chainId,
+      provider, signer, account, rawWalletAccount: walletAccount, chainId,
       isCorrectNetwork, usdcBalance, roleHint, connecting, error, nodeOnline,
+      // 1:1 Email <-> Wallet binding controls
+      walletBindingStatus, walletBindingMessage, bindingBusy, linkConnectedWallet,
       // Sandbox controls
       isSandbox, sandboxRole, sandboxAvailable, sandboxPersonas,
       enterSandbox, exitSandbox,

@@ -1,5 +1,7 @@
 const express = require("express");
 const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
 const mongoose = require("mongoose");
 const router = express.Router();
 const { ethers } = require("ethers");
@@ -7,6 +9,39 @@ const { issueNonce, SIWE_PREFIX } = require("../middleware/siwe");
 const AuthUser = require("../models/AuthUser");
 const AuthNonce = require("../models/AuthNonce");
 const User = require("../models/User");
+
+const LOCAL_DEFAULT_WALLETS = [
+  "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+  "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+];
+
+function getReservedSandboxWallets() {
+  const set = new Set();
+  const add = (addr) => {
+    if (typeof addr === "string" && WALLET_RX.test(addr.trim())) {
+      set.add(addr.trim().toLowerCase());
+    }
+  };
+  let isLocal = false;
+  try {
+    const addrPath = path.resolve(__dirname, "../../deployed-addresses.json");
+    if (fs.existsSync(addrPath)) {
+      const deployed = JSON.parse(fs.readFileSync(addrPath, "utf8"));
+      add(deployed.demoOwner);
+      add(deployed.demoInvestor);
+      const net = String(deployed.network || "").toLowerCase();
+      isLocal = net === "localhost" || net === "hardhat";
+    }
+  } catch { /* ignore */ }
+  const mode = String(process.env.VITE_NETWORK_MODE || "").toLowerCase();
+  if (mode === "local" || mode === "localhost" || mode === "hardhat") isLocal = true;
+  add(process.env.VITE_DEMO_OWNER_ADDRESS);
+  add(process.env.VITE_DEMO_INVESTOR_ADDRESS);
+  if (isLocal) {
+    LOCAL_DEFAULT_WALLETS.forEach(add);
+  }
+  return set;
+}
 
 const JWT_ALG = "HS256";
 const JWT_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -260,6 +295,46 @@ router.post("/login", async (req, res) => {
   }
 });
 
+// ── GET /api/auth/wallet-status/:wallet — Check 1:1 binding availability ────
+// Never reveals any email address or user PII.
+router.get("/wallet-status/:wallet", async (req, res) => {
+  try {
+    const wallet = String(req.params.wallet || "").trim().toLowerCase();
+    if (!WALLET_RX.test(wallet)) {
+      return res.status(400).json({ error: "Invalid wallet address" });
+    }
+
+    let currentUserId = null;
+    const rawAuth = req.header("authorization") || "";
+    const bearer = rawAuth.toLowerCase().startsWith("bearer ") ? rawAuth.slice(7).trim() : "";
+    if (bearer) {
+      try {
+        const decoded = verifyJwt(bearer);
+        currentUserId = decoded?.sub || null;
+      } catch {
+        currentUserId = null;
+      }
+    }
+
+    const isSandboxReserved = getReservedSandboxWallets().has(wallet);
+    let ownerDoc = null;
+    if (mongoose.connection.readyState === 1) {
+      ownerDoc = await AuthUser.findOne({ assetWallet: wallet }).select("_id").lean();
+    }
+
+    return res.json({
+      wallet,
+      isSandboxReserved,
+      isLinked: Boolean(ownerDoc),
+      ownedByCurrentUser: Boolean(
+        ownerDoc && currentUserId && String(ownerDoc._id) === String(currentUserId)
+      ),
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || "Wallet status check failed" });
+  }
+});
+
 router.get("/me", requireJwt, async (req, res) => {
   if (!requireDbReady(res)) return;
 
@@ -288,6 +363,11 @@ router.patch("/me", requireJwt, async (req, res) => {
           return res.status(400).json({ error: "Enter a valid 0x wallet address" });
         }
         const wallet = rawWallet.toLowerCase();
+        if (getReservedSandboxWallets().has(wallet)) {
+          return res.status(403).json({
+            error: "This wallet is reserved for 1-Click Sandbox Mode. Create a personal account in MetaMask (Add Account) to link your own wallet.",
+          });
+        }
         // Prevent wallet-spoofing / 409 lockout: require cryptographic proof
         // via SIWE signature when linking a new wallet address.
         const signature = String(req.body?.signature || "").trim();

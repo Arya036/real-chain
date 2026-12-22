@@ -38,6 +38,7 @@ function Navbar() {
   const {
     account, usdcBalance, connecting, connect, error, fmtAddr,
     isCorrectNetwork, roleHint, switchToExpectedNetwork, switchAccount, disconnect,
+    walletBindingStatus, walletBindingMessage, bindingBusy, linkConnectedWallet,
     isSandbox, sandboxRole, sandboxAvailable, enterSandbox, exitSandbox,
   } = useWeb3();
   const navigate = useNavigate();
@@ -326,6 +327,17 @@ function Navbar() {
         </div>
       </nav>
 
+      {isAuthenticated && !isSandbox && walletBindingStatus !== "none" && walletBindingStatus !== "verified" && walletBindingStatus !== "checking" && (
+        <WalletBindingBanner
+          status={walletBindingStatus}
+          message={walletBindingMessage}
+          busy={bindingBusy}
+          onLink={async () => {
+            try { await linkConnectedWallet(); } catch { /* surfaced via ErrorBanner */ }
+          }}
+          onSwitch={switchAccount}
+        />
+      )}
       {error && <ErrorBanner error={error} />}
 
       {/* Mobile nav drawer */}
@@ -430,6 +442,36 @@ function SettingsPopover({ isUGFEnabled, setUGFEnabled, onClose }) {
       </div>
 
       <button className="btn btn-ghost btn-sm full-width" style={{ marginTop: 14 }} onClick={onClose}>Close</button>
+    </div>
+  );
+}
+
+function WalletBindingBanner({ status, message, busy, onLink, onSwitch }) {
+  const needsSign = status === "needs_binding";
+  const bg = needsSign ? "rgba(37, 99, 235, 0.09)" : "var(--danger-soft)";
+  const border = needsSign ? "#2563eb" : "var(--red-500)";
+  const text = needsSign ? "#1e3a8a" : "var(--red-500)";
+
+  return (
+    <div role="alert" style={{
+      background: bg,
+      borderBottom: `1px solid ${border}`,
+      padding: "10px 24px",
+      fontSize: 13,
+      color: text,
+      display: "flex", alignItems: "center", gap: 12, justifyContent: "center", flexWrap: "wrap",
+    }}>
+      <Icon name={needsSign ? "shield" : "alert"} size={15} />
+      <span style={{ fontWeight: 500 }}>{message}</span>
+      {needsSign ? (
+        <button className="btn btn-primary btn-sm" onClick={onLink} disabled={busy}>
+          {busy ? "Waiting for signature…" : "Verify & link wallet (free)"}
+        </button>
+      ) : (
+        <button className="btn btn-secondary btn-sm" onClick={onSwitch}>
+          Switch MetaMask account
+        </button>
+      )}
     </div>
   );
 }

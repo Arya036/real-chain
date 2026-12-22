@@ -125,6 +125,16 @@ app.use("/api/market", require("./routes/market"));
 app.use("/api/stats", requireDb, require("./routes/stats"));
 
 
+// ── Root welcome route ───────────────────────────────────────────────────────
+app.get("/", (_req, res) => {
+  res.json({
+    service: "RealChain API",
+    status: "ok",
+    health: "/api/health",
+    sandbox: "/api/sandbox/personas",
+  });
+});
+
 // ── Health check ─────────────────────────────────────────────────────────────
 app.get("/api/health", (req, res) => {
   res.json({

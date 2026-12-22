@@ -41,6 +41,8 @@ export default function OwnerDashboard() {
     nodeOnline,
     isSandbox,
     switchToExpectedNetwork,
+    linkConnectedWallet,
+    refreshUsdcBalance,
     getReadFactory,
     getReadPropertyContracts,
     fmtUsdc,
@@ -48,24 +50,28 @@ export default function OwnerDashboard() {
     fmtAddr,
     fmtInr,
   } = useWeb3();
-  const { user: authUser, isAuthenticated, updateProfile } = useAuth();
+  const { user: authUser, isAuthenticated } = useAuth();
   const { ugfExecute, ugfApprove, isUGFEnabled, logTx } = useUGF();
   const { toast } = useToast();
   const [props, setProps] = useState([]);
   const [loading, setLoading] = useState(true);
   const [creatingNew, setCreatingNew] = useState(false);
   const [creatingBusy, setCreatingBusy] = useState(false);
+  const [withdrawingRebate, setWithdrawingRebate] = useState(false);
   const [newProp, setNewProp] = useState({ name: "", location: "", valueInr: "", price: "", imageUrl: "" });
   const [walletDraft, setWalletDraft] = useState(authUser?.assetWallet || "");
   const [savingWallet, setSavingWallet] = useState(false);
   const [walletError, setWalletError] = useState("");
 
-  const isAdminSession = isAuthenticated && authUser?.role === "owner";
+  const isAdminSession = isAuthenticated && authUser?.role === "owner" && !isSandbox;
   const savedAssetWallet = authUser?.assetWallet || "";
+  // Security fix: an authenticated email owner ONLY sees properties of their
+  // cryptographically verified wallet — never falls back to whatever wallet
+  // another user left unlocked in MetaMask on a shared browser.
   const effectiveOwnerWallet = useMemo(() => {
-    const candidate = savedAssetWallet || account || "";
+    const candidate = isAdminSession ? savedAssetWallet : (account || "");
     return ethers.isAddress(candidate) ? ethers.getAddress(candidate) : "";
-  }, [savedAssetWallet, account]);
+  }, [isAdminSession, savedAssetWallet, account]);
   const canWriteAsOwner = Boolean(
     account &&
     effectiveOwnerWallet &&
@@ -199,13 +205,15 @@ export default function OwnerDashboard() {
           cadenceDays = Math.max(1, Math.round(median / 86_400));
         }
 
-        const [ownerSupply, totalSupply, ownerAllowance] = await Promise.all([
+        const [ownerSupply, totalSupply, ownerAllowance, ownerPending] = await Promise.all([
           token.balanceOf(p.owner),
           token.totalSupply(),
           token.allowance(p.owner, p.marketplace).catch(() => 0n),
+          rental.pendingDividends(p.owner).catch(() => 0n),
         ]);
         list.push({
           id: i, property: p, totalDeposited, ownerSupply, totalSupply, ownerAllowance,
+          ownerPending,
           epochs, cadenceDays, lastDepositAt,
           holderShares: null, // filled async by fetchHolderConcentration
           lastTxHash: null,
@@ -287,6 +295,44 @@ export default function OwnerDashboard() {
 
   const totalRent = useMemo(() => props.reduce((s, x) => s + x.totalDeposited, 0n), [props]);
   const totalEpochs = useMemo(() => props.reduce((s, x) => s + x.epochs.length, 0), [props]);
+  const totalOwnerPending = useMemo(() => props.reduce((s, x) => s + (x.ownerPending || 0n), 0n), [props]);
+
+  async function handleWithdrawOwnerRebates() {
+    if (!canWriteAsOwner) {
+      toast.error("Owner write locked", { msg: "Connect the matching owner wallet first." });
+      return;
+    }
+    const claimable = props.filter((x) => (x.ownerPending || 0n) > 0n);
+    if (claimable.length === 0) return;
+    setWithdrawingRebate(true);
+    try {
+      for (const item of claimable) {
+        // eslint-disable-next-line no-await-in-loop
+        const receipt = await ugfExecute(
+          item.property.rentalDistribution,
+          RENTAL_DISTRIBUTION_ABI,
+          "claimAll",
+          [],
+          { propertyId: item.id }
+        );
+        const txHash = receipt?.hash || receipt?.transactionHash || null;
+        logTx({
+          txHash,
+          type: "claim",
+          propertyId: item.id,
+          amount: Number(item.ownerPending) / 1e6,
+          gasMethod: isSandbox ? "sandbox" : "eth",
+        });
+      }
+      toast.success("Unsold-equity rebate withdrawn", { msg: `${fmtUsdc(totalOwnerPending)} returned to your owner wallet.` });
+      await refreshUsdcBalance();
+      await load();
+    } catch (e) {
+      toast.error("Withdrawal failed", { msg: friendlyTxError(e) });
+    } finally {
+      setWithdrawingRebate(false);
+    }
+  }
 
   function friendlyTxError(e) {
     const msg = String(e?.shortMessage || e?.reason || e?.message || e || "");
@@ -358,24 +404,23 @@ export default function OwnerDashboard() {
   async function handleSaveAssetWallet(raw = walletDraft) {
     if (!isAdminSession) return;
     const next = String(raw || "").trim();
-    if (!next) {
-      setWalletError("Enter the wallet address that should receive owner assets.");
+    if (!account) {
+      setWalletError("Connect your personal MetaMask wallet first, then sign to verify ownership.");
       return;
     }
-    if (!ethers.isAddress(next)) {
-      setWalletError("Enter a valid 0x wallet address.");
+    if (next && (!ethers.isAddress(next) || next.toLowerCase() !== account.toLowerCase())) {
+      setWalletError("For security, switch MetaMask to that wallet first — wallet linking requires a free SIWE signature.");
       return;
     }
 
     setSavingWallet(true);
     setWalletError("");
     try {
-      const normalized = ethers.getAddress(next);
-      await updateProfile({ assetWallet: normalized });
-      setWalletDraft(normalized);
-      toast.success("Owner wallet saved", { msg: `${fmtAddr(normalized)} will be used for owned properties.` });
+      await linkConnectedWallet();
+      setWalletDraft(ethers.getAddress(account));
+      toast.success("Owner wallet verified & linked", { msg: `${fmtAddr(account)} is now bound to your account.` });
     } catch (e) {
-      setWalletError((e.message || "Could not save wallet").slice(0, 180));
+      setWalletError((e.message || "Could not verify wallet").slice(0, 180));
     } finally {
       setSavingWallet(false);
     }
@@ -517,12 +562,45 @@ export default function OwnerDashboard() {
       )}
 
       {/* Top stats row */}
-      <div className="stats-row" style={{ marginBottom: 32 }}>
+      <div className="stats-row" style={{ marginBottom: 24 }}>
         <KpiCard icon="building" label="Properties owned" value={String(props.length)} tone="accent" />
         <KpiCard icon="coins" label="Total rent deposited" value={fmtUsdc(totalRent)} tone="gold" />
         <KpiCard icon="history" label="Total epochs" value={String(totalEpochs)} tone="success" />
         <KpiCard icon="user" label="Owner wallet" value={effectiveOwnerWallet ? fmtAddr(effectiveOwnerWallet) : "Not set"} mono tone="muted" />
       </div>
+
+      {/* Unsold-equity rent rebate card — keeps owner's unsold shares' rent withdrawable here instead of /investor */}
+      {totalOwnerPending > 0n && (
+        <div
+          className="card card-elevated"
+          style={{
+            marginBottom: 24,
+            padding: "16px 20px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 16,
+            flexWrap: "wrap",
+            borderLeft: "4px solid var(--accent-lime, #B9FF66)",
+          }}
+        >
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 15 }}>
+              Unsold-equity rent rebate available: <span style={{ color: "#16a34a" }}>{fmtUsdc(totalOwnerPending)}</span>
+            </div>
+            <div className="text-xs text-muted" style={{ marginTop: 3 }}>
+              Pro-rata rent belonging to PROP shares you still hold (unsold primary inventory). Withdraw anytime so it isn&apos;t locked in the contract.
+            </div>
+          </div>
+          <button
+            className="btn btn-primary btn-sm"
+            onClick={handleWithdrawOwnerRebates}
+            disabled={!canWriteAsOwner || withdrawingRebate}
+          >
+            {withdrawingRebate ? "Withdrawing…" : `Withdraw ${fmtUsdc(totalOwnerPending)}`}
+          </button>
+        </div>
+      )}
 
       {creatingNew && (
         <CreatePropertyForm
@@ -611,11 +689,11 @@ function AdminWalletPanel({
             style={{ fontSize: 12, padding: "6px 10px", flex: 1 }}
           />
           <button className="btn btn-primary btn-sm" onClick={() => onSave()} disabled={savingWallet} style={{ flexShrink: 0 }}>
-            {savingWallet ? "Saving" : "Save"}
+            {savingWallet ? "Signing…" : "Verify & Link"}
           </button>
           {account && (
             <button className="btn btn-ghost btn-sm" onClick={() => onSave(account)} disabled={savingWallet} style={{ flexShrink: 0, fontSize: 11 }}>
-              Use connected
+              Link connected
             </button>
           )}
         </div>
